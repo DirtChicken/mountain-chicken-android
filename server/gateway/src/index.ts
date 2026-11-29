@@ -1,6 +1,6 @@
-import { nodeOdmClient } from "./odm";
-import { createGateway } from "./server";
-import { JobStore } from "./store";
+import { nodeOdmClient } from "./odm.js";
+import { createGateway } from "./server.js";
+import { JobStore } from "./store.js";
 
 const key = process.env.APP_KEY ?? "";
 if (!key) {

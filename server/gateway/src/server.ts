@@ -1,10 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { cameraCenter, centersFromReconstruction, geoText, type OdmClient, type PoseRecord } from "./odm";
-import { objToGlb } from "./meshglb";
-import { findBytes, findText, unzip } from "./zip";
-import { applyChunk, JobStore, safeName, type JobState } from "./store";
+import { cameraCenter, centersFromReconstruction, geoText, type OdmClient, type PoseRecord } from "./odm.js";
+import { objToGlb } from "./meshglb.js";
+import { findBytes, findText, unzip } from "./zip.js";
+import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
 
 export type GatewayOptions = {
   key: string;

@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, opensfmCenter, type OdmClient } from "./odm";
-import { splitMesh, parseObj } from "./meshglb";
-import { createGateway } from "./server";
-import { JobStore } from "./store";
+import { CLOSE_RANGE_OPTIONS, opensfmCenter, type OdmClient } from "./odm.js";
+import { splitMesh, parseObj } from "./meshglb.js";
+import { createGateway } from "./server.js";
+import { JobStore } from "./store.js";
 
 const KEY = "test-key";
 

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { PoseRecord } from "./odm";
+import type { PoseRecord } from "./odm.js";
 
 export type PhotoState = {
   total: number;
