@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore } from "react";
 import { Image, ScrollView, StyleSheet, Text } from "react-native";
 import { BigButton } from "../components/ui";
 import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
+import { readMeshBuild, subscribeMeshBuild } from "../device/meshBuild";
 import { readTextureReport, subscribeTextureReport } from "../device/textureReport";
 import { readTrace, setSafeViewer, subscribeTrace } from "../device/diagnostics";
 import { colors, space } from "../theme/theme";
@@ -10,6 +11,7 @@ export default function DiagnosticsScreen() {
   const trace = useSyncExternalStore(subscribeTrace, readTrace, readTrace);
   const depth = useSyncExternalStore(subscribeDepthReport, readDepthReport, readDepthReport);
   const texture = useSyncExternalStore(subscribeTextureReport, readTextureReport, readTextureReport);
+  const meshBuild = useSyncExternalStore(subscribeMeshBuild, readMeshBuild, readMeshBuild);
   const [showPhoto, setShowPhoto] = useState(false);
   return (
     <ScrollView contentContainerStyle={styles.body}>
@@ -27,6 +29,9 @@ export default function DiagnosticsScreen() {
       <Text style={styles.meta}>{depth.imageHz} image frames/sec · {depth.samplesPerSec} points/sec · {depth.total} points this scan</Text>
       <Text style={styles.bodyText}>{depth.message}</Text>
       {depth.lastError ? <Text style={styles.meta}>Depth image note: {depth.lastError}</Text> : null}
+      <Text style={styles.label}>Saved face</Text>
+      <Text style={styles.value}>{meshBuild ? `${meshBuild.source} · ${meshBuild.points} points · ${meshBuild.spacingMeters.toFixed(2)} m apart` : "No face saved this session"}</Text>
+      {meshBuild ? <Text style={styles.bodyText}>{meshBuild.message}</Text> : null}
       <Text style={styles.label}>Face photo</Text>
       <Text style={styles.value}>{texture.keyframesCaptured} frames kept · {texture.keyframesUsed} used in the bake</Text>
       <Text style={styles.meta}>

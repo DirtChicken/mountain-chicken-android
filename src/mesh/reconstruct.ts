@@ -1,5 +1,6 @@
 import type { Vector3 } from "../domain/types";
 import { boundsOf, cross, length, sub } from "../domain/vec";
+import { faceGrid, prefersFaceGrid } from "./faceGrid";
 import { surfaceNets } from "./surfaceNets";
 import type { SurfaceMesh } from "./types";
 
@@ -17,6 +18,12 @@ export type ReconstructOptions = {
  */
 export function reconstructSurface(points: Vector3[], options: ReconstructOptions = {}): SurfaceMesh | null {
   if (points.length < 12) return null;
+  if (prefersFaceGrid(points)) {
+    const sheet = faceGrid(points);
+    if (sheet && sheet.indices.length >= 12) {
+      return { ...sheet, normals: computeNormals(sheet.positions, sheet.indices) };
+    }
+  }
   const rawBounds = boundsOf(points);
   if (!rawBounds) return null;
 

@@ -25,6 +25,10 @@ export interface RockScan {
   scanQuality?: "low" | "medium" | "high";
   boundingBox?: { min: Vector3; max: Vector3 };
   referenceImages?: string[];
+  /** hit-test, depth image, features, or planes. */
+  depthSource?: string;
+  depthPointCount?: number;
+  sampleSpacingMeters?: number;
 }
 
 export interface Route {

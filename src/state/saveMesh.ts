@@ -29,6 +29,9 @@ export async function saveMeshScan(input: {
   grade?: string;
   routeType?: Route["type"];
   notes?: string;
+  depthSource?: string;
+  depthPointCount?: number;
+  sampleSpacingMeters?: number;
 }): Promise<string> {
   const fix = await readLocation();
   const draft = buildScan({
@@ -52,7 +55,13 @@ export async function saveMeshScan(input: {
   const photos = sharpest(input.photos ?? []);
   await writePhoto(meshUrl, storedMesh, photos, input.origin ?? { x: 0, y: 0, z: 0 });
   await storeFingerprints(meshUrl, draft.id, input.name, storedMesh, photos, input.origin ?? { x: 0, y: 0, z: 0 });
-  const scan: RockScan = { ...draft, meshUrl };
+  const scan: RockScan = {
+    ...draft,
+    meshUrl,
+    depthSource: input.depthSource,
+    depthPointCount: input.depthPointCount,
+    sampleSpacingMeters: input.sampleSpacingMeters,
+  };
   await useLibrary.getState().addScan(scan);
   if (input.points && input.points.length >= 2) {
     const route = buildRoute({

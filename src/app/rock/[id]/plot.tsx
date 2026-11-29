@@ -183,6 +183,11 @@ export default function PlotScreen() {
         <Text style={styles.length}>
           {stats} · {draft.length} points · {routeLengthMeters(draft).toFixed(2)} m
         </Text>
+        {scan.depthSource ? (
+          <Text style={styles.length}>
+            {scan.depthSource} · {scan.depthPointCount ?? 0} depth samples · {(scan.sampleSpacingMeters ?? 0).toFixed(2)} m apart
+          </Text>
+        ) : null}
         <ChipRow>
           {POINT_TYPES.map((type) => (
             <Chip key={type} label={type} selected={pointType === type} onPress={() => setPointType(type)} />

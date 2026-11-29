@@ -22,6 +22,8 @@ import type { Mat4 } from "../viewer/math";
 import type { SurfaceMesh } from "../mesh/types";
 import type { Route } from "../domain/types";
 import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
+import { depthSourceLabel, noteMeshBuild } from "../device/meshBuild";
+import { medianSpacing } from "../mesh/faceGrid";
 import { spillFusionCheckpoint } from "../storage/fusionCheckpoint";
 import { runDetailJob, saveDetailPhotos } from "../detail/job";
 import type { CoverageCell } from "../mesh/coverage";
@@ -131,8 +133,22 @@ export default function ScanScreen() {
           Alert.alert("No surface", "Those samples did not connect into a face. Cover more of the rock.");
           return;
         }
+        const depth = readDepthReport();
+        const groups = groupedSamples();
+        const spacing = medianSpacing(choice.points);
+        const depthSource = depthSourceLabel(depth.source, depth.imageHz, groups.depth.length, groups.feature.length);
+        noteMeshBuild({
+          source: depthSource,
+          points: choice.points.length,
+          spacingMeters: spacing,
+          message: depth.imageHz > 0
+            ? `Depth images fed the mesh at ${depth.imageHz}/s.`
+            : "No depth image frames were stored, so the face is built from the points the camera hits returned.",
+        });
         const description = [
           choice.warning,
+          `Depth source: ${depthSource}.`,
+          `${choice.points.length} points, ${spacing.toFixed(2)} m apart.`,
           `Camera mesh source: ${capture.source}.`,
           capture.worldVertices ? `Live mesh ${capture.worldVertices} vertices.` : "",
           getScanPhotos().length ? `${getScanPhotos().length} camera photos.` : "",
@@ -159,6 +175,9 @@ export default function ScanScreen() {
           quality: isDetailMode() ? "high" : choice.quality,
           photos,
           origin,
+          depthSource,
+          depthPointCount: choice.points.length,
+          sampleSpacingMeters: spacing,
         });
         if (isDetailMode()) {
           const saved = useLibrary.getState().scans.find((item) => item.id === id);
