@@ -74,6 +74,11 @@ export default function RockScreen() {
           High detail: {detailJob.message} {detailJob.progress ? `(${detailJob.progress}%)` : ""}
         </Text>
       ) : null}
+      {detailJob?.report ? (
+        <Text style={styles.meta}>
+          {detailJob.report.triangles.toLocaleString()} triangles · {(detailJob.report.glbBytes / 1_000_000).toFixed(1)} MB · {detailJob.report.seconds}s · {detailJob.report.texture}
+        </Text>
+      ) : null}
       {detailJob?.status === "failed" && scan.meshUrl ? (
         <BigButton label="Try the high detail upload again" tone="slate" onPress={() => runDetailJob(scan.meshUrl!)} />
       ) : null}

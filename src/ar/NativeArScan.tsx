@@ -12,7 +12,7 @@ import {
 } from "@reactvision/react-viro";
 import { bestHit, hitPosition, sampleKind } from "./hits";
 import { scanStage } from "./scanStage";
-import { addScanPhoto, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
+import { addScanPhoto, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteCaptureWarning, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
 import { captureArColor, describeNative } from "rock-vision";
 import { captureDisplayColor } from "../vision/frames";
 import { pullMeasuredDepth } from "../vision/depth";
@@ -117,7 +117,15 @@ async function sharpEnough(jpegBase64: string): Promise<boolean> {
   try {
     const mark = await describeNative(jpegBase64);
     if (!mark.sharpness) return true;
-    return mark.sharpness >= 12;
+    if (mark.sharpness < 8) {
+      noteCaptureWarning("Low light or blur. Hold still and keep the rock brighter.");
+      return false;
+    }
+    if (mark.sharpness < 12) {
+      noteCaptureWarning("Blur or motion. Hold still, then cover that side again.");
+      return false;
+    }
+    return true;
   } catch {
     return true;
   }

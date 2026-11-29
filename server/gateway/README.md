@@ -58,14 +58,18 @@ In the app, open Settings. Server URL `http://192.168.1.147:8787`. App key is th
 - `Authorization: Bearer <APP_KEY>` on every route except `/health`.
 - Photos upload in chunks (`Content-Range: bytes start-end/total`). A dropped upload continues from the last byte.
 - Each photo can include an ARCore pose and intrinsics. Those are stored as `poses.json`. A `geo.txt` in a local meter frame is also sent to NodeODM as a camera prior. The phone still computes the final scale, rotation, and translation from NodeODM's camera positions, so holds stay on the rough scan.
-- The NodeODM task uses feature-quality high, pc-quality high, mesh-size 300000, skip-orthophoto, and skip-report.
-- The textured OBJ is packed into one GLB and split so each piece has at most 65000 vertices and 16-bit indices.
+- The NodeODM task is close-range: feature-quality high, pc-quality high, mesh-octree-depth 11, mesh-size 200000, use-3dmesh, one texture atlas, unseen faces dropped, skip-orthophoto, and skip-report. Depth 12 and `ultra` quality are not used. On a Quadro P2000 (5 GB) and 32 GB of RAM they run the machine out of memory. `max-concurrency` is 4 for the same reason.
+- There is no GPS. ARCore camera centers go in as `geo.txt` in a local meter frame (`gps-accuracy` 0.2 m) so the mesh keeps a real scale. The phone still lines that mesh up with the scan.
+- The textured OBJ (`odm_texturing`) and its JPEG atlas become one GLB. The atlas is capped at 4096 pixels and JPEG-compressed. The mesh is capped around 400,000 triangles and split so each piece has at most 65000 vertices and 16-bit indices. The material is unlit so the photo is not washed out by a second light.
 
 ## Stop and update
 
+The gateway on this PC is a copy of `server\gateway`, currently at `C:\mountain-chicken-gateway`. After a gateway change, copy that folder over the copy (leave the existing `.env` in place), then rebuild the gateway image. NodeODM's image does not need a new pull. The new options are sent on the next task.
+
 ```powershell
-docker compose down
-docker compose up -d --build
+cd C:\mountain-chicken-gateway
+docker compose up -d --build gateway
+curl http://127.0.0.1:8787/health
 ```
 
-`docker compose down` does not delete `D:\nodeodm-data`.
+`docker compose down` does not delete `D:\nodeodm-data`. A full `docker compose up -d --build` also restarts NodeODM, which is only needed if that service was stopped.

@@ -9,6 +9,7 @@ import type { Route, RoutePoint, Vector3 } from "../../../domain/types";
 import { routeLengthMeters } from "../../../domain/route";
 import { highestIndex, vertexCount } from "../../../mesh/prepareMesh";
 import type { SurfaceMesh } from "../../../mesh/types";
+import { surfaceFromGlb } from "../../../mesh/glbMesh";
 import { faceModelUris, loadDisplayMesh } from "../../../storage/meshFiles";
 import { useLibrary } from "../../../state/useLibrary";
 import { colors, space } from "../../../theme/theme";
@@ -22,6 +23,7 @@ type DrawProps = {
   objUri?: string | null;
   glbUri?: string | null;
   textureUri?: string | null;
+  hitMesh?: SurfaceMesh | null;
   onModelError?: () => void;
 };
 
@@ -49,6 +51,7 @@ export default function PlotScreen() {
   const [glbUri, setGlbUri] = useState<string | null>(null);
   const [fallbackGlbUri, setFallbackGlbUri] = useState<string | null>(null);
   const [useFallback, setUseFallback] = useState(false);
+  const [hitMesh, setHitMesh] = useState<SurfaceMesh | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pointType, setPointType] = useState<RoutePoint["type"]>("hold");
   const [draft, setDraft] = useState<RoutePoint[]>([]);
@@ -88,6 +91,16 @@ export default function PlotScreen() {
           setTextureUri(face?.jpgUri ?? null);
           setGlbUri(face?.glbUri ?? null);
           setFallbackGlbUri(face?.fallbackGlbUri ?? null);
+        }
+        if (!cancelled && face?.raycastGlbUri) {
+          try {
+            const { File } = await import("expo-file-system");
+            const bytes = new Uint8Array(await new File(face.raycastGlbUri).bytes());
+            const detailed = surfaceFromGlb(bytes);
+            if (!cancelled) setHitMesh(detailed);
+          } catch {
+            if (!cancelled) setHitMesh(null);
+          }
         }
       })
       .catch((loadError: unknown) => {
@@ -159,10 +172,11 @@ export default function PlotScreen() {
             objUri={scan.meshUrl}
             glbUri={useFallback ? fallbackGlbUri : glbUri}
             textureUri={textureUri}
+            hitMesh={useFallback ? null : hitMesh}
             onModelError={() => {
               if (fallbackGlbUri) setUseFallback(true);
             }}
-            hint={glbUri || textureUri ? "Photo of the face, in the scan's meters. One finger turns it. Pinch zooms. Tap to plot." : "No photo was saved with this scan, so the rock is plain stone. One finger turns it. Tap to plot."}
+            hint={glbUri && !useFallback ? "Photo model, in the scan's meters. One finger turns it all the way around. Two fingers pinch or slide. Double-tap recenters. Tap to plot." : "One finger turns it all the way around. Two fingers pinch or slide. Double-tap recenters. Tap to plot."}
           />
         </ViewerBoundary>
       ) : (

@@ -1,4 +1,7 @@
+import { fitAtlas } from "./texture.js";
+
 const MAX_VERTICES = 65000;
+export const MAX_TRIANGLES = 400_000;
 
 export type ObjMesh = {
   positions: number[];
@@ -45,6 +48,86 @@ export function parseObj(text: string): ObjMesh {
     }
   }
   return { positions: outPositions, uvs: outUvs, faces };
+}
+
+/** Cluster vertices when NodeODM returns more than a phone can draw. UVs stay with the cluster. */
+export function decimateMesh(mesh: ObjMesh, maxTriangles = MAX_TRIANGLES): ObjMesh {
+  if (mesh.faces.length / 3 <= maxTriangles) return mesh;
+  let cell = initialCell(mesh, maxTriangles);
+  let next = cluster(mesh, cell);
+  for (let attempt = 0; attempt < 6 && next.faces.length / 3 > maxTriangles; attempt++) {
+    cell *= 1.6;
+    next = cluster(mesh, cell);
+  }
+  return next.faces.length >= 3 ? next : mesh;
+}
+
+function initialCell(mesh: ObjMesh, maxTriangles: number): number {
+  const count = mesh.positions.length / 3;
+  const triangles = Math.max(1, mesh.faces.length / 3);
+  const keep = Math.max(500, Math.floor(count * (maxTriangles / triangles)));
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < count; i++) {
+    for (let axis = 0; axis < 3; axis++) {
+      const value = mesh.positions[i * 3 + axis];
+      min[axis] = Math.min(min[axis], value);
+      max[axis] = Math.max(max[axis], value);
+    }
+  }
+  const size = max.map((value, axis) => Math.max(1e-4, value - min[axis]));
+  return Math.cbrt((size[0] * size[1] * size[2]) / keep);
+}
+
+function cluster(mesh: ObjMesh, cell: number): ObjMesh {
+  const count = mesh.positions.length / 3;
+  const min = [Infinity, Infinity, Infinity];
+  for (let i = 0; i < count; i++) {
+    for (let axis = 0; axis < 3; axis++) min[axis] = Math.min(min[axis], mesh.positions[i * 3 + axis]);
+  }
+  const step = Math.max(cell, 1e-6);
+  const groups = new Map<string, number>();
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const weights: number[] = [];
+  const remap = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    const x = mesh.positions[i * 3];
+    const y = mesh.positions[i * 3 + 1];
+    const z = mesh.positions[i * 3 + 2];
+    const key = `${Math.floor((x - min[0]) / step)},${Math.floor((y - min[1]) / step)},${Math.floor((z - min[2]) / step)}`;
+    let id = groups.get(key);
+    if (id == null) {
+      id = weights.length;
+      groups.set(key, id);
+      positions.push(0, 0, 0);
+      uvs.push(0, 0);
+      weights.push(0);
+    }
+    remap[i] = id;
+    weights[id] += 1;
+    positions[id * 3] += x;
+    positions[id * 3 + 1] += y;
+    positions[id * 3 + 2] += z;
+    uvs[id * 2] += mesh.uvs[i * 2] ?? 0;
+    uvs[id * 2 + 1] += mesh.uvs[i * 2 + 1] ?? 0;
+  }
+  for (let id = 0; id < weights.length; id++) {
+    const weight = weights[id] || 1;
+    positions[id * 3] /= weight;
+    positions[id * 3 + 1] /= weight;
+    positions[id * 3 + 2] /= weight;
+    uvs[id * 2] /= weight;
+    uvs[id * 2 + 1] /= weight;
+  }
+  const faces: number[] = [];
+  for (let i = 0; i < mesh.faces.length; i += 3) {
+    const a = remap[mesh.faces[i]];
+    const b = remap[mesh.faces[i + 1]];
+    const c = remap[mesh.faces[i + 2]];
+    if (a !== b && b !== c && a !== c) faces.push(a, b, c);
+  }
+  return { positions, uvs, faces };
 }
 
 export type MeshPart = { positions: Float32Array; uvs: Float32Array; indices: Uint16Array };
@@ -140,8 +223,10 @@ export function meshToGlb(parts: MeshPart[], jpeg: Uint8Array | null): Uint8Arra
     scenes: [{ nodes: [0] }],
     nodes: [{ mesh: 0 }],
     meshes: [{ primitives }],
+    extensionsUsed: jpeg ? ["KHR_materials_unlit"] : [],
     materials: [jpeg ? {
       pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: 1 },
+      extensions: { KHR_materials_unlit: {} },
     } : { pbrMetallicRoughness: { baseColorFactor: [0.72, 0.62, 0.45, 1], metallicFactor: 0, roughnessFactor: 1 } }],
     textures: jpeg ? [{ source: 0 }] : [],
     images: jpeg && imageView >= 0 ? [{ mimeType: "image/jpeg", bufferView: imageView }] : [],
@@ -168,8 +253,33 @@ export function meshToGlb(parts: MeshPart[], jpeg: Uint8Array | null): Uint8Arra
   return Uint8Array.from(glb);
 }
 
+export type GlbBuild = {
+  glb: Uint8Array;
+  triangles: number;
+  vertices: number;
+  parts: number;
+  textureWidth: number;
+  textureHeight: number;
+  textureBytes: number;
+};
+
+export function buildTexturedGlb(objText: string, jpeg: Uint8Array | null, maxVertices = MAX_VERTICES): GlbBuild {
+  const mesh = decimateMesh(parseObj(objText));
+  const atlas = jpeg && jpeg.length ? fitAtlas(jpeg) : null;
+  const parts = splitMesh(mesh, maxVertices);
+  return {
+    glb: meshToGlb(parts, atlas ? atlas.bytes : null),
+    triangles: mesh.faces.length / 3,
+    vertices: parts.reduce((sum, part) => sum + part.positions.length / 3, 0),
+    parts: parts.length,
+    textureWidth: atlas?.width ?? 0,
+    textureHeight: atlas?.height ?? 0,
+    textureBytes: atlas?.bytes.length ?? 0,
+  };
+}
+
 export function objToGlb(objText: string, jpeg: Uint8Array | null, maxVertices = MAX_VERTICES): Uint8Array {
-  return meshToGlb(splitMesh(parseObj(objText), maxVertices), jpeg);
+  return buildTexturedGlb(objText, jpeg, maxVertices).glb;
 }
 
 function align4(value: number): number {

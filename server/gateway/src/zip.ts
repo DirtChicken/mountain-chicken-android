@@ -33,3 +33,22 @@ export function findBytes(files: Map<string, Buffer>, suffix: string): Buffer | 
   }
   return null;
 }
+
+/** Prefer the textured model and its atlas over the untextured mesh in the same zip. */
+export function pickBuffer(
+  files: Map<string, Buffer>,
+  accept: (name: string) => boolean,
+  rank: (name: string, bytes: Buffer) => number,
+): Buffer | null {
+  let best: Buffer | null = null;
+  let score = -Infinity;
+  for (const [name, bytes] of files) {
+    if (!accept(name)) continue;
+    const next = rank(name, bytes);
+    if (next >= score) {
+      score = next;
+      best = bytes;
+    }
+  }
+  return best;
+}

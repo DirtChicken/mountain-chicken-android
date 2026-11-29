@@ -1,9 +1,9 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { cameraCenter, centersFromReconstruction, geoText, type OdmClient, type PoseRecord } from "./odm.js";
-import { objToGlb } from "./meshglb.js";
-import { findBytes, findText, unzip } from "./zip.js";
+import { CLOSE_RANGE_OPTIONS, cameraCenter, centersFromReconstruction, geoText, type OdmClient, type PoseRecord } from "./odm.js";
+import { buildTexturedGlb } from "./meshglb.js";
+import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
 
 export type GatewayOptions = {
@@ -162,10 +162,12 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   const poses = Object.values(job.poses);
   files.push({ name: "poses.json", bytes: Buffer.from(JSON.stringify(poses)) });
   if (poses.length) files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
+  const started = Date.now();
+  job.report = { options: CLOSE_RANGE_OPTIONS, startedAt: new Date(started).toISOString() };
   const taskId = await options.odm.createTask(files);
   job.taskId = taskId;
   job.status = "running";
-  job.message = "NodeODM is building the face.";
+  job.message = "NodeODM is building a textured mesh.";
   options.store.write(job);
   for (;;) {
     const info = await options.odm.taskInfo(taskId);
@@ -178,13 +180,36 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   }
   const archive = await options.odm.downloadAll(taskId);
   const filesInZip = unzip(archive);
-  const obj = findText(filesInZip, ".obj");
-  if (!obj) throw new Error("NodeODM finished without an OBJ");
-  const texture = findBytes(filesInZip, ".jpg");
-  const glb = objToGlb(obj, texture ? new Uint8Array(texture) : null);
+  const objBytes = pickBuffer(
+    filesInZip,
+    (name) => name.toLowerCase().endsWith(".obj"),
+    (name, bytes) => (/textur/i.test(name) ? 1e12 : 0) + bytes.length,
+  );
+  const obj = objBytes?.toString("utf8") ?? findText(filesInZip, ".obj");
+  if (!obj) throw new Error("NodeODM finished without a textured OBJ");
+  const texture = pickBuffer(
+    filesInZip,
+    (name) => /\.jpe?g$/i.test(name),
+    (name, bytes) => (/textur|atlas|_kd/i.test(name) ? 1e12 : 0) + bytes.length,
+  );
+  const built = buildTexturedGlb(obj, texture ? new Uint8Array(texture) : null);
   const modelPath = options.store.modelPath(job.id);
   mkdirSync(dirname(modelPath), { recursive: true });
-  writeFileSync(modelPath, glb);
+  writeFileSync(modelPath, built.glb);
+  const finished = Date.now();
+  job.report = {
+    options: CLOSE_RANGE_OPTIONS,
+    startedAt: job.report?.startedAt ?? new Date(started).toISOString(),
+    finishedAt: new Date(finished).toISOString(),
+    seconds: Math.round((finished - started) / 1000),
+    glbBytes: built.glb.length,
+    triangles: built.triangles,
+    vertices: built.vertices,
+    textureWidth: built.textureWidth,
+    textureHeight: built.textureHeight,
+    textureBytes: built.textureBytes,
+    parts: built.parts,
+  };
   const reconstruction = findText(filesInZip, "reconstruction.json");
   const centers = reconstruction ? centersFromReconstruction(JSON.parse(reconstruction)) : [];
   const pairs = centers.flatMap((item) => {

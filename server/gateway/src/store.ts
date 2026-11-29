@@ -9,6 +9,20 @@ export type PhotoState = {
   complete: boolean;
 };
 
+export type JobReport = {
+  options: { name: string; value: string }[];
+  startedAt: string;
+  finishedAt?: string;
+  seconds?: number;
+  glbBytes?: number;
+  triangles?: number;
+  vertices?: number;
+  textureWidth?: number;
+  textureHeight?: number;
+  textureBytes?: number;
+  parts?: number;
+};
+
 export type JobState = {
   id: string;
   createdAt: string;
@@ -18,6 +32,7 @@ export type JobState = {
   taskId: string | null;
   photos: Record<string, PhotoState>;
   poses: Record<string, PoseRecord>;
+  report?: JobReport;
 };
 
 export class JobStore {

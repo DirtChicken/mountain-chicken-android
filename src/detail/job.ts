@@ -7,6 +7,16 @@ import { readDetailSettings } from "./settings";
 const CHUNK = 256 * 1024;
 const running = new Set<string>();
 
+export type DetailReport = {
+  options: string;
+  seconds: number;
+  glbBytes: number;
+  triangles: number;
+  vertices: number;
+  texture: string;
+  parts: number;
+};
+
 export type DetailJobFile = {
   meshUrl: string;
   jobId: string | null;
@@ -14,6 +24,24 @@ export type DetailJobFile = {
   status: string;
   progress: number;
   message: string;
+  report?: DetailReport;
+};
+
+type RemoteJob = {
+  status: string;
+  progress: number;
+  message: string;
+  report?: {
+    options?: { name: string; value: string }[];
+    seconds?: number;
+    glbBytes?: number;
+    triangles?: number;
+    vertices?: number;
+    textureWidth?: number;
+    textureHeight?: number;
+    textureBytes?: number;
+    parts?: number;
+  };
 };
 
 export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Promise<void> {
@@ -122,15 +150,17 @@ async function work(meshUrl: string): Promise<void> {
       await request(`${base}/v1/jobs/${jobId}/start`, { method: "POST", headers });
     }
     let status = "running";
-    let message = "The PC is building the detailed face.";
+    let message = "The PC is building the textured rock.";
     let progress = 40;
+    let report: DetailReport | undefined;
     while (status !== "complete" && status !== "failed") {
       await new Promise((resolve) => setTimeout(resolve, 4000));
-      const body = await request(`${base}/v1/jobs/${jobId}`, { headers }) as { status: string; progress: number; message: string };
+      const body = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
       status = body.status;
       progress = 40 + Math.round((body.progress ?? 0) * 0.5);
       message = body.message || message;
-      await writeJob(meshUrl, { ...job, jobId, status, progress, message });
+      report = slimReport(body.report) ?? report;
+      await writeJob(meshUrl, { ...job, jobId, status, progress, message, report });
     }
     if (status !== "complete") return;
     const model = await fetch(`${base}/v1/jobs/${jobId}/model.glb`, { headers });
@@ -142,6 +172,7 @@ async function work(meshUrl: string): Promise<void> {
         ...job,
         jobId,
         status: "failed",
+        report,
         message: "The PC finished a model, but it could not be lined up with this scan. The rough model is still the one on screen.",
       });
       return;
@@ -150,12 +181,14 @@ async function work(meshUrl: string): Promise<void> {
     const detail = new File(new File(meshUrl).parentDirectory, "mesh-detail.glb");
     if (!detail.exists) detail.create();
     await detail.write(glb);
+    const savedReport = report ? { ...report, glbBytes: glb.length } : report;
     await writeJob(meshUrl, {
       ...job,
       jobId,
       status: "complete",
       progress: 100,
-      message: "High detail model is lined up with this scan. The first mesh is still here if this one will not open.",
+      report: savedReport,
+      message: `High detail model is lined up with this scan (scale ${similarity.scale.toFixed(2)}). Turn it all the way around. The rough mesh is still here if this one will not open.`,
     });
   } catch (error) {
     const latest = await readDetailJob(meshUrl);
@@ -210,6 +243,23 @@ async function errorText(response: Response): Promise<string> {
   } catch {
     return `The PC answered ${response.status}`;
   }
+}
+
+function slimReport(report: RemoteJob["report"]): DetailReport | undefined {
+  if (!report || report.glbBytes == null || report.triangles == null) return undefined;
+  const options = (report.options ?? []).map((option) => `${option.name}=${option.value}`).join(", ");
+  const texture = report.textureWidth
+    ? `${report.textureWidth}×${report.textureHeight} · ${report.textureBytes ?? 0} bytes`
+    : "none";
+  return {
+    options,
+    seconds: report.seconds ?? 0,
+    glbBytes: report.glbBytes,
+    triangles: report.triangles,
+    vertices: report.vertices ?? 0,
+    texture,
+    parts: report.parts ?? 0,
+  };
 }
 
 async function writeJob(meshUrl: string, job: DetailJobFile): Promise<void> {

@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CLOSE_RANGE_OPTIONS, opensfmCenter, type OdmClient } from "./odm.js";
-import { splitMesh, parseObj } from "./meshglb.js";
+import { buildTexturedGlb, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
+import { encode } from "jpeg-js";
+import { fitAtlas } from "./texture.js";
 import { createGateway } from "./server.js";
 import { JobStore } from "./store.js";
 
@@ -14,9 +16,14 @@ test("close-range options ask NodeODM for a high mesh and skip the orthophoto", 
   const names = new Map(CLOSE_RANGE_OPTIONS.map((option) => [option.name, option.value]));
   assert.equal(names.get("feature-quality"), "high");
   assert.equal(names.get("pc-quality"), "high");
-  assert.equal(names.get("mesh-size"), "300000");
+  assert.equal(names.get("mesh-octree-depth"), "11");
+  assert.equal(names.get("mesh-size"), "200000");
+  assert.equal(names.get("use-3dmesh"), "true");
+  assert.equal(names.get("texturing-single-material"), "true");
+  assert.equal(names.get("texturing-keep-unseen-faces"), "false");
   assert.equal(names.get("skip-orthophoto"), "true");
   assert.equal(names.get("skip-report"), "true");
+  assert.equal(names.get("max-concurrency"), "4");
 });
 
 test("a mesh with too many vertices is split into 16-bit pieces", () => {
@@ -122,6 +129,38 @@ test("an identity OpenSfM pose sits at the origin", () => {
   assert.equal(center[0] + 0, 0);
   assert.equal(center[1] + 0, 0);
   assert.equal(center[2] + 0, 0);
+});
+
+test("a dense sheet is decimated under the phone triangle cap and the atlas is unlit", () => {
+  const positions = [];
+  const uvs = [];
+  const faces = [];
+  const n = 40;
+  for (let y = 0; y <= n; y++) {
+    for (let x = 0; x <= n; x++) {
+      positions.push(x * 0.01, y * 0.01, 0);
+      uvs.push(x / n, y / n);
+    }
+  }
+  const row = n + 1;
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const a = y * row + x;
+      faces.push(a, a + 1, a + row, a + 1, a + row + 1, a + row);
+    }
+  }
+  const mesh = decimateMesh({ positions, uvs, faces }, 200);
+  assert.ok(mesh.faces.length / 3 <= 200);
+  assert.ok(mesh.faces.length >= 3);
+  assert.equal(mesh.uvs.length / 2, mesh.positions.length / 3);
+  const jpeg = encode({ data: new Uint8Array(16 * 16 * 4).fill(180), width: 16, height: 16 }, 80);
+  const fitted = fitAtlas(jpeg.data instanceof Uint8Array ? jpeg.data : Uint8Array.from(jpeg.data), 8);
+  assert.ok(fitted.width <= 8 && fitted.height <= 8);
+  const built = buildTexturedGlb("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n", fitted.bytes);
+  const jsonLength = new DataView(built.glb.buffer, built.glb.byteOffset, built.glb.byteLength).getUint32(12, true);
+  const json = new TextDecoder().decode(built.glb.slice(20, 20 + jsonLength));
+  assert.match(json, /KHR_materials_unlit/);
+  assert.equal(built.triangles, 1);
 });
 
 test("obj triangles survive parsing", () => {

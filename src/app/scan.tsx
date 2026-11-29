@@ -253,7 +253,7 @@ export default function ScanScreen() {
               <Text style={styles.badgeText}>
                 {capture.paused ? "paused" : capture.tracking} · {capture.depthCount} depth · {depth.samplesPerSec}/s · {depth.mode} · {capture.photoCount} photos
               </Text>
-              <CoverageMap cells={capture.coverage} />
+              {capture.detail ? <OrbitRing filled={capture.orbit} /> : <CoverageMap cells={capture.coverage} />}
             </View>
           ) : null}
           {refineParam ? (
@@ -314,8 +314,8 @@ export default function ScanScreen() {
               disabled={saving}
               onPress={() => {
                 if (!showName) {
-                  if (isDetailMode() && getScanPhotos().length < 60) {
-                    Alert.alert("Need more overlap", `High detail keeps going until 60 sharp photos. This pass has ${getScanPhotos().length}.`, [
+                  if (isDetailMode() && getScanPhotos().length < 80) {
+                    Alert.alert("Need more overlap", `High detail keeps going until 80 sharp photos, and 150 is a full walk around. This pass has ${getScanPhotos().length}.`, [
                       { text: "Keep scanning", style: "cancel" },
                       { text: "Save the rough scan", onPress: () => { setDetailMode(false); setCapturePaused(true); setShowName(true); } },
                     ]);
@@ -337,6 +337,35 @@ export default function ScanScreen() {
           />
         </View>
       </SafeAreaView>
+    </View>
+  );
+}
+
+function OrbitRing({ filled }: { filled: boolean[] }) {
+  const size = 132;
+  return (
+    <View style={{ width: size, height: size, marginTop: 8 }}>
+      {[0, 1, 2].map((band) =>
+        Array.from({ length: 12 }, (_, sector) => {
+          const angle = (sector / 12) * Math.PI * 2 - Math.PI / 2;
+          const radius = 24 + band * 16;
+          const on = filled[band * 12 + sector];
+          return (
+            <View
+              key={`${band}-${sector}`}
+              style={{
+                position: "absolute",
+                left: size / 2 + Math.cos(angle) * radius - 5,
+                top: size / 2 + Math.sin(angle) * radius - 5,
+                width: 10,
+                height: 10,
+                borderRadius: 5,
+                backgroundColor: on ? (band === 1 ? colors.copper : colors.sand) : colors.line,
+              }}
+            />
+          );
+        }),
+      )}
     </View>
   );
 }

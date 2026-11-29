@@ -1,13 +1,25 @@
-/** Close-range NodeODM options. The mesh is still split to 16-bit indices before the phone downloads it. */
+/**
+ * Close-range rock options for a Quadro P2000 (5 GB) and 32 GB RAM.
+ * Octree depth 11, not 12, and four threads keep the Poisson step and the GPU feature match inside that budget.
+ * mesh-size is a vertex cap (about 400k triangles). The gateway still decimates past that.
+ * gps-accuracy is the ARCore geo.txt prior in meters. Photos have no GPS, and the orthophoto is skipped.
+ */
 export const CLOSE_RANGE_OPTIONS: { name: string; value: string }[] = [
   { name: "feature-quality", value: "high" },
   { name: "pc-quality", value: "high" },
-  { name: "mesh-size", value: "300000" },
+  { name: "mesh-octree-depth", value: "11" },
+  { name: "mesh-size", value: "200000" },
+  { name: "use-3dmesh", value: "true" },
+  { name: "texturing-single-material", value: "true" },
+  { name: "texturing-keep-unseen-faces", value: "false" },
+  { name: "texturing-data-term", value: "gmi" },
   { name: "skip-orthophoto", value: "true" },
   { name: "skip-report", value: "true" },
   { name: "auto-boundary", value: "true" },
-  { name: "use-3dmesh", value: "true" },
-  { name: "pc-filter", value: "0" },
+  { name: "pc-filter", value: "2.5" },
+  { name: "gps-accuracy", value: "0.2" },
+  { name: "optimize-disk-space", value: "true" },
+  { name: "max-concurrency", value: "4" },
 ];
 
 export type PoseRecord = {
@@ -21,7 +33,7 @@ export type PoseRecord = {
   worldFromCamera: number[];
 };
 
-/** Local meter frame. ARCore Y-up becomes the geo.txt altitude. ODM may use this as a prior; the phone still aligns afterwards. */
+/** Local meter frame from ARCore, not a GPS fix. Y-up becomes altitude. The phone still aligns the finished mesh. */
 export function geoText(poses: PoseRecord[]): string {
   const lines = ["+proj=tmerc +lat_0=0 +lon_0=0 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs"];
   for (const pose of poses) {

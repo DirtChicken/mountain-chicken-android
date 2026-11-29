@@ -3,6 +3,7 @@ import { noteKeyframeCaptured } from "../device/textureReport";
 import { dist, length, sub } from "../domain/vec";
 import type { Vector3 } from "../domain/types";
 import { coverageAdvice, coverageGrid, type CoverageCell } from "../mesh/coverage";
+import { centroid, orbitAdvice, orbitCoverage } from "../mesh/orbitCoverage";
 import { FUSION_VOXEL, fuseSample } from "../mesh/fusion";
 import type { ScanPhoto } from "../mesh/photo";
 import { pointsFromMap } from "../mesh/samples";
@@ -23,6 +24,8 @@ export type CaptureSnapshot = {
   photoCount: number;
   detail: boolean;
   coverage: CoverageCell[][];
+  orbit: boolean[];
+  warning: string;
 };
 
 const map = new Map<string, Accum>();
@@ -39,6 +42,8 @@ let paused = false;
 let detail = false;
 let voxel = FUSION_VOXEL;
 let lastCamera: Vector3 | null = null;
+let warning = "";
+let warningUntil = 0;
 let snapshot: CaptureSnapshot = emptySnapshot();
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -60,6 +65,8 @@ export function resetCapture(): void {
   detail = false;
   voxel = FUSION_VOXEL;
   lastCamera = null;
+  warning = "";
+  warningUntil = 0;
   resetDepthReport();
   publish();
 }
@@ -137,12 +144,15 @@ export function addScanPhoto(photo: ScanPhoto): void {
     const speed = dist(place, lastPhotoPlace) / Math.max(0.25, (now - lastPhotoAt) / 1000);
     lastPhotoAt = now;
     lastPhotoPlace = place;
-    if (speed > (detail ? 0.55 : 0.85)) return;
+    if (speed > (detail ? 0.55 : 0.85)) {
+      if (detail) noteCaptureWarning("Motion blur. Slow down and hold still between photos.");
+      return;
+    }
   } else {
     lastPhotoAt = now;
     lastPhotoPlace = place;
   }
-  const overlap = detail ? 0.12 : 0.22;
+  const overlap = detail ? 0.4 : 0.22;
   if (place && photos.some((existing) => {
     const other = photoPosition(existing);
     return other ? dist(place, other) < overlap : false;
@@ -192,6 +202,13 @@ function photoPosition(photo: ScanPhoto): Vector3 | null {
   return photo.position ?? null;
 }
 
+export function noteCaptureWarning(message: string): void {
+  warning = message;
+  warningUntil = Date.now() + 5000;
+  if (timer) return;
+  publish();
+}
+
 export function subscribeCapture(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -223,10 +240,14 @@ function publish(): void {
   const coverage = coverageGrid(points);
   const distance = lastCamera && points.length ? distanceToCloud(lastCamera, points) : null;
   const face = tracking === "locked" ? coverageAdvice(coverage, distance) : trackingMessage;
+  const cameras = localCameras();
+  const cloud = groups.depth.length >= 12 ? groups.depth : points;
+  const orbit = orbitCoverage(cameras, centroid(cloud.length ? cloud : cameras));
+  const blur = Date.now() < warningUntil ? `${warning} ` : "";
   coaching = paused
     ? "Paused. This is still the same scan. Resume to keep fusing, or finish when you mean to stop."
     : detail
-      ? `${face} High detail: ${photos.length} of 60 to 150 sharp photos.`
+      ? `${blur}${orbitAdvice(orbit, photos.length)}`
       : face;
   snapshot = {
     sampleCount: map.size,
@@ -243,6 +264,8 @@ function publish(): void {
     photoCount: photos.length,
     detail,
     coverage,
+    orbit: orbit.filled,
+    warning: Date.now() < warningUntil ? warning : "",
   };
   listeners.forEach((listener) => listener());
 }
@@ -263,7 +286,19 @@ function emptySnapshot(): CaptureSnapshot {
     photoCount: 0,
     detail: false,
     coverage: Array.from({ length: 8 }, () => new Array<CoverageCell>(8).fill(0)),
+    orbit: new Array<boolean>(36).fill(false),
+    warning: "",
   };
+}
+
+function localCameras(): Vector3[] {
+  const cameras: Vector3[] = [];
+  for (const photo of photos) {
+    const place = photoPosition(photo);
+    if (!place) continue;
+    cameras.push(origin ? sub(place, origin) : place);
+  }
+  return cameras;
 }
 
 function distanceToCloud(camera: Vector3, points: Vector3[]): number {
