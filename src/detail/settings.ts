@@ -1,4 +1,6 @@
-export const DEFAULT_DETAIL_URL = "http://192.168.1.147:8787";
+import { DEFAULT_DETAIL_URL, normalizeGatewayUrl } from "./reach";
+
+export { DEFAULT_DETAIL_URL };
 
 const URL_KEY = "mc.detail.url";
 const KEY_KEY = "mc.detail.key";
@@ -13,14 +15,14 @@ export type DetailSettings = {
 export async function readDetailSettings(): Promise<DetailSettings> {
   const [url, appKey, wait] = await Promise.all([read(URL_KEY), read(KEY_KEY), read(WAIT_KEY)]);
   return {
-    url: url || DEFAULT_DETAIL_URL,
+    url: normalizeGatewayUrl(url || ""),
     appKey: appKey ?? "",
     waitForLan: wait !== "off",
   };
 }
 
 export async function writeDetailSettings(next: DetailSettings): Promise<void> {
-  await write(URL_KEY, next.url.trim() || DEFAULT_DETAIL_URL);
+  await write(URL_KEY, normalizeGatewayUrl(next.url));
   await write(KEY_KEY, next.appKey.trim());
   await write(WAIT_KEY, next.waitForLan ? "on" : "off");
 }

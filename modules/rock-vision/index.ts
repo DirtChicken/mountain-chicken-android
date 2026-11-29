@@ -33,6 +33,8 @@ type NativeModule = {
   captureArColor?: () => Promise<ColorFrame & { bytes?: number }>;
   describe: (jpegBase64: string) => Promise<{ points?: NativeFeature[]; sharpness?: number; error?: string }>;
   sampleDepth: () => Promise<DepthSample>;
+  probeGateway?: (url: string, appKey: string) => Promise<{ ok: boolean; status: number; cleartextBlocked: boolean; error: string }>;
+  networkPath?: () => Promise<{ vpn: boolean; wifi: boolean; cellular: boolean }>;
 };
 
 let native: NativeModule | null | undefined;
@@ -65,6 +67,18 @@ export function captureArColor(): Promise<ColorFrame & { bytes?: number }> {
     return Promise.resolve({ success: false, error: "ARCore color capture is not in this install" });
   }
   return (current as NativeModule & { captureArColor: () => Promise<ColorFrame & { bytes?: number }> }).captureArColor();
+}
+
+export function probeGatewayNative(url: string, appKey: string) {
+  const current = module();
+  if (!current?.probeGateway) return null;
+  return current.probeGateway(url, appKey);
+}
+
+export function networkPathNative() {
+  const current = module();
+  if (!current?.networkPath) return null;
+  return current.networkPath();
 }
 
 export function sampleDepth(): Promise<DepthSample> {

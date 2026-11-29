@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Switch, Text, TextInput, View } from "react-native";
 import { BigButton } from "../components/ui";
 import { noteScreen } from "../device/diagnostics";
+import { probeGateway } from "../detail/reach";
 import { readDetailSettings, writeDetailSettings, type DetailSettings } from "../detail/settings";
 import { colors, space } from "../theme/theme";
 
@@ -9,6 +10,8 @@ export default function SettingsScreen() {
   noteScreen("settings");
   const [settings, setSettings] = useState<DetailSettings | null>(null);
   const [saved, setSaved] = useState(false);
+  const [probe, setProbe] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
 
   useEffect(() => {
     void readDetailSettings().then(setSettings);
@@ -56,6 +59,21 @@ export default function SettingsScreen() {
           void writeDetailSettings(settings).then(() => setSaved(true));
         }}
       />
+      <BigButton
+        label={testing ? "Testing…" : "Test connection"}
+        tone="slate"
+        disabled={testing}
+        onPress={() => {
+          setTesting(true);
+          setProbe(null);
+          void writeDetailSettings(settings)
+            .then(() => probeGateway(settings.url, settings.appKey))
+            .then((result) => setProbe(result.error))
+            .catch((error: unknown) => setProbe(error instanceof Error ? error.message : "The test failed."))
+            .finally(() => setTesting(false));
+        }}
+      />
+      {probe ? <Text style={{ color: colors.chalk, fontSize: 16, lineHeight: 22 }}>{probe}</Text> : null}
     </View>
   );
 }

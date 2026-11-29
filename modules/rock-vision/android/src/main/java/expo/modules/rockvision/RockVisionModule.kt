@@ -1,7 +1,10 @@
 package expo.modules.rockvision
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -9,6 +12,8 @@ import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import java.net.HttpURLConnection
+import java.net.URL
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -91,6 +96,70 @@ class RockVisionModule : Module() {
       }
     }
 
+    AsyncFunction("networkPath") {
+      val context = appContext.reactContext ?: return@AsyncFunction mapOf("vpn" to false, "wifi" to false, "cellular" to false)
+      val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+      var vpn = false
+      var wifi = false
+      var cellular = false
+      for (network in manager.allNetworks) {
+        val caps = manager.getNetworkCapabilities(network) ?: continue
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) vpn = true
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) wifi = true
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cellular = true
+      }
+      mapOf("vpn" to vpn, "wifi" to wifi, "cellular" to cellular)
+    }
+
+    AsyncFunction("probeGateway") Coroutine { url: String, appKey: String ->
+      withContext(Dispatchers.IO) {
+        val base = url.trim().trimEnd('/')
+        try {
+          val health = http("GET", "$base/health", null)
+          if (health.code !in 200..299) {
+            return@withContext mapOf(
+              "ok" to false,
+              "status" to health.code,
+              "cleartextBlocked" to false,
+              "error" to "Health HTTP ${health.code}: ${health.body.take(180)}",
+            )
+          }
+          if (appKey.isBlank()) {
+            return@withContext mapOf(
+              "ok" to true,
+              "status" to health.code,
+              "cleartextBlocked" to false,
+              "error" to "Health OK (${health.body.take(160)}). Add the app key before uploading.",
+            )
+          }
+          val authed = http("GET", "$base/v1/jobs/00000000-0000-0000-0000-000000000000", appKey.trim())
+          if (authed.code == 401) {
+            return@withContext mapOf(
+              "ok" to false,
+              "status" to 401,
+              "cleartextBlocked" to false,
+              "error" to "The PC answered, but the app key was rejected (401).",
+            )
+          }
+          mapOf(
+            "ok" to true,
+            "status" to authed.code,
+            "cleartextBlocked" to false,
+            "error" to "Connected. ${health.body.take(160)}",
+          )
+        } catch (error: Exception) {
+          val message = error.message ?: error.javaClass.simpleName
+          val cleartext = message.contains("CLEARTEXT", ignoreCase = true) || message.contains("cleartext", ignoreCase = true)
+          mapOf(
+            "ok" to false,
+            "status" to 0,
+            "cleartextBlocked" to cleartext,
+            "error" to if (cleartext) "Android blocked plain HTTP (cleartext). $message" else "Network error: $message",
+          )
+        }
+      }
+    }
+
     AsyncFunction("describe") Coroutine { jpegBase64: String ->
       withContext(Dispatchers.Default) {
         val bytes = Base64.decode(jpegBase64, Base64.DEFAULT)
@@ -120,6 +189,26 @@ class RockVisionModule : Module() {
         mapOf("points" to points, "sharpness" to best)
       }
     }
+  }
+}
+
+private data class HttpResult(val code: Int, val body: String)
+
+private fun http(method: String, url: String, appKey: String?): HttpResult {
+  val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+    requestMethod = method
+    connectTimeout = 6000
+    readTimeout = 6000
+    instanceFollowRedirects = false
+    if (!appKey.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $appKey")
+  }
+  return try {
+    val code = connection.responseCode
+    val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+    val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+    HttpResult(code, body)
+  } finally {
+    connection.disconnect()
   }
 }
 

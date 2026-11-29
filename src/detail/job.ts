@@ -1,5 +1,6 @@
 import { fromBase64 } from "../codec/base64";
 import type { ScanPhoto } from "../mesh/photo";
+import { probeGateway, normalizeGatewayUrl } from "./reach";
 import { similarityFromPairs, transformGlb, type AlignmentPair } from "./similarity";
 import { readDetailSettings } from "./settings";
 
@@ -77,15 +78,20 @@ async function work(meshUrl: string): Promise<void> {
     await writeJob(meshUrl, { ...job, message: "Add the PC app key in Settings, then open this rock again." });
     return;
   }
-  if (!(await lanReady(settings.url, settings.waitForLan))) {
+  const base = normalizeGatewayUrl(settings.url);
+  const probe = await probeGateway(base, settings.appKey);
+  if (settings.waitForLan && !probe.ok) {
     await writeJob(meshUrl, {
       ...job,
       status: "waiting",
-      message: "The PC is not reachable. Photos stay on the phone and this rock is saved. Upload retries on Wi-Fi or Teleport.",
+      message: `${probe.error} Photos stay on the phone. Upload retries when the PC answers.`,
     });
     return;
   }
-  const base = settings.url.replace(/\/$/, "");
+  if (!probe.ok && probe.cleartextBlocked) {
+    await writeJob(meshUrl, { ...job, status: "waiting", message: probe.error });
+    return;
+  }
   const headers = { authorization: `Bearer ${settings.appKey}` };
   try {
     let jobId = job.jobId;
@@ -183,20 +189,10 @@ async function uploadPhoto(base: string, headers: Record<string, string>, jobId:
   }
 }
 
-async function lanReady(url: string, wait: boolean): Promise<boolean> {
-  if (!wait) return true;
-  try {
-    const Network = await import("expo-network");
-    const state = await Network.getNetworkStateAsync();
-    if (state.type === Network.NetworkStateType.WIFI) return true;
-  } catch {
-    // A missing network module still gets a chance to reach the PC over VPN.
-  }
-  try {
-    const health = await fetch(`${url.replace(/\/$/, "")}/health`, { signal: AbortSignal.timeout(4000) });
-    return health.ok;
-  } catch {
-    return false;
+export async function resumeQueuedUploads(meshUrls: string[]): Promise<void> {
+  for (const meshUrl of meshUrls) {
+    const job = await readDetailJob(meshUrl);
+    if (job && job.status !== "complete" && job.status !== "failed") runDetailJob(meshUrl);
   }
 }
 

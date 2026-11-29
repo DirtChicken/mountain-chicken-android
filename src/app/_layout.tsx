@@ -4,6 +4,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { bootDiagnostics } from "../device/diagnostics";
+import { resumeQueuedUploads } from "../detail/job";
 import { useLibrary } from "../state/useLibrary";
 import { colors } from "../theme/theme";
 
@@ -11,7 +12,10 @@ export default function RootLayout() {
   bootDiagnostics();
   const hydrate = useLibrary((state) => state.hydrate);
   useEffect(() => {
-    void hydrate();
+    void hydrate().then(() => {
+      const urls = useLibrary.getState().scans.flatMap((scan) => (scan.meshUrl ? [scan.meshUrl] : []));
+      void resumeQueuedUploads(urls);
+    });
   }, [hydrate]);
 
   return (
