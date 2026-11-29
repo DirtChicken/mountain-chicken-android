@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PanResponder, StyleSheet, Text, View } from "react-native";
+import { PanResponder, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   Viro3DObject,
   Viro3DSceneNavigator,
@@ -15,13 +15,12 @@ import {
 import { noteTextureLoad } from "../device/textureReport";
 import { noteScreen } from "../device/diagnostics";
 import type { Route, RoutePoint, Vector3 } from "../domain/types";
-import { diagonal, midpoint } from "../domain/vec";
 import { logError } from "../log";
 import { VIEWER_LIMITS } from "../mesh/prepareMesh";
 import type { SurfaceMesh } from "../mesh/types";
 import { colors } from "../theme/theme";
 import { orbitEye, rayFromScreen } from "../viewer/math";
-import { clampPitch, panTarget } from "../viewer/orbit";
+import { clampPitch, frameOrbit, meshFrameKey, panTarget, pinchDistance, smoothDistance } from "../viewer/orbit";
 import { raycastMesh } from "../viewer/raycast";
 import { placeMesh } from "../ar/placeMesh";
 
@@ -61,16 +60,21 @@ const camera = {
   onModelError: undefined as (() => void) | undefined,
   textureUri: null as string | null,
   hitMesh: null as SurfaceMesh | null,
-  framed: null as SurfaceMesh | null,
+  framedKey: "",
+  minDistance: 0.2,
+  maxDistance: 40,
   width: 1,
   height: 1,
   moved: false,
+  pointers: 1,
   lastX: 0,
   lastY: 0,
-  span: 0,
   midX: 0,
   midY: 0,
-  lastTap: 0,
+  gesture: "none" as "none" | "pinch" | "pan",
+  pinchStartSpan: 0,
+  pinchStartDistance: 2.5,
+  pinchGoal: null as number | null,
   tapTimer: null as ReturnType<typeof setTimeout> | null,
 };
 
@@ -79,38 +83,47 @@ let bumpView = () => {};
 const pan = PanResponder.create({
   onStartShouldSetPanResponder: () => true,
   onMoveShouldSetPanResponder: () => true,
+  onPanResponderTerminationRequest: () => false,
   onPanResponderGrant: (event) => {
-    camera.moved = false;
-    const touches = event.nativeEvent.touches;
-    if (touches.length >= 2) {
-      camera.span = Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY);
-      camera.midX = (touches[0].pageX + touches[1].pageX) / 2;
-      camera.midY = (touches[0].pageY + touches[1].pageY) / 2;
+    if (camera.tapTimer) {
+      clearTimeout(camera.tapTimer);
+      camera.tapTimer = null;
     }
+    camera.moved = false;
+    camera.pointers = event.nativeEvent.touches.length;
+    camera.gesture = "none";
+    camera.pinchGoal = null;
+    camera.pinchStartDistance = camera.distance;
+    camera.pinchStartSpan = 0;
+    if (event.nativeEvent.touches.length >= 2) beginPinch(event.nativeEvent.touches);
     camera.lastX = event.nativeEvent.locationX;
     camera.lastY = event.nativeEvent.locationY;
   },
   onPanResponderMove: (event) => {
     const touches = event.nativeEvent.touches;
+    camera.pointers = Math.max(camera.pointers, touches.length);
     if (touches.length >= 2) {
-      const span = Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY);
+      if (camera.gesture !== "pinch" && camera.gesture !== "pan") beginPinch(touches);
+      const span = touchSpan(touches);
       const midX = (touches[0].pageX + touches[1].pageX) / 2;
       const midY = (touches[0].pageY + touches[1].pageY) / 2;
-      if (camera.span > 0) {
-        const zoom = camera.span / span;
-        if (Math.abs(span - camera.span) > 10) {
-          camera.distance = Math.min(40, Math.max(0.25, camera.distance * zoom));
-        } else {
-          camera.target = panTarget(camera.target, camera.yaw, camera.pitch, camera.distance, midX - camera.midX, midY - camera.midY, camera.height);
-        }
+      const spread = Math.abs(span - camera.pinchStartSpan);
+      if (camera.gesture === "pinch" || spread > 8) {
+        camera.gesture = "pinch";
+        const goal = pinchDistance(camera.pinchStartDistance, camera.pinchStartSpan, span, camera.minDistance, camera.maxDistance);
+        camera.pinchGoal = goal;
+        camera.distance = smoothDistance(camera.distance, goal);
+      } else {
+        camera.gesture = "pan";
+        camera.target = panTarget(camera.target, camera.yaw, camera.pitch, camera.distance, midX - camera.midX, midY - camera.midY, camera.height);
+        camera.midX = midX;
+        camera.midY = midY;
       }
-      camera.span = span;
-      camera.midX = midX;
-      camera.midY = midY;
       camera.moved = true;
       bumpView();
       return;
     }
+    if (camera.gesture === "pinch" || camera.gesture === "pan") return;
     const dx = event.nativeEvent.locationX - camera.lastX;
     const dy = event.nativeEvent.locationY - camera.lastY;
     if (Math.abs(dx) + Math.abs(dy) > 2) camera.moved = true;
@@ -121,20 +134,14 @@ const pan = PanResponder.create({
     bumpView();
   },
   onPanResponderRelease: (event) => {
-    if (camera.moved || !camera.onPick || !camera.mesh) return;
-    const now = Date.now();
+    if (camera.gesture === "pinch" && camera.pinchGoal != null) camera.distance = camera.pinchGoal;
+    const plot = !camera.moved && camera.pointers < 2;
+    camera.gesture = "none";
+    camera.pinchGoal = null;
+    bumpView();
+    if (!plot || !camera.onPick || !camera.mesh) return;
     const x = event.nativeEvent.locationX;
     const y = event.nativeEvent.locationY;
-    if (now - camera.lastTap < 300) {
-      if (camera.tapTimer) clearTimeout(camera.tapTimer);
-      camera.tapTimer = null;
-      camera.lastTap = 0;
-      if (camera.framed) frameMesh(camera.framed);
-      bumpView();
-      return;
-    }
-    camera.lastTap = now;
-    if (camera.tapTimer) clearTimeout(camera.tapTimer);
     camera.tapTimer = setTimeout(() => {
       camera.tapTimer = null;
       const mesh = camera.hitMesh && camera.hitMesh.indices.length >= 3 ? camera.hitMesh : camera.mesh;
@@ -153,20 +160,35 @@ const pan = PanResponder.create({
         }),
       );
       if (hit) camera.onPick(hit.point);
-    }, 280);
+    }, 220);
+  },
+  onPanResponderTerminate: () => {
+    if (camera.gesture === "pinch" && camera.pinchGoal != null) camera.distance = camera.pinchGoal;
+    camera.gesture = "none";
+    camera.pinchGoal = null;
+    bumpView();
   },
 });
 
+function touchSpan(touches: readonly { pageX: number; pageY: number }[]): number {
+  return Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY);
+}
+
+function beginPinch(touches: readonly { pageX: number; pageY: number }[]): void {
+  camera.pinchStartSpan = touchSpan(touches);
+  camera.pinchStartDistance = camera.distance;
+  camera.midX = (touches[0].pageX + touches[1].pageX) / 2;
+  camera.midY = (touches[0].pageY + touches[1].pageY) / 2;
+}
+
 function frameMesh(mesh: SurfaceMesh): void {
-  const { min, max } = mesh.bounds ?? { min: undefined, max: undefined };
-  const values = [min?.x, min?.y, min?.z, max?.x, max?.y, max?.z];
-  camera.target = !min || !max || values.some((value) => typeof value !== "number" || !Number.isFinite(value))
-    ? { x: 0, y: 1, z: 0 }
-    : midpoint(min, max);
-  camera.yaw = 0.6;
-  camera.pitch = 0.35;
-  const span = diagonal(mesh.bounds);
-  camera.distance = Number.isFinite(span) ? Math.max(0.6, span * 1.8) : 2.5;
+  const frame = frameOrbit(mesh.bounds);
+  camera.target = frame.target;
+  camera.yaw = frame.yaw;
+  camera.pitch = frame.pitch;
+  camera.distance = frame.distance;
+  camera.minDistance = frame.minDistance;
+  camera.maxDistance = frame.maxDistance;
 }
 
 function RockScene() {
@@ -267,11 +289,15 @@ export function ViroMeshView({ mesh, routes = [], draft = [], onPick, hint, objU
   camera.onModelError = onModelError;
   camera.textureUri = textureUri;
   camera.hitMesh = hitMesh;
-  if (camera.framed !== mesh) {
-    camera.framed = mesh;
-    frameMesh(mesh);
-  }
   /* eslint-enable react-hooks/immutability */
+
+  useEffect(() => {
+    const key = meshFrameKey(mesh);
+    if (camera.framedKey === key) return;
+    camera.framedKey = key;
+    frameMesh(mesh);
+    bumpView();
+  }, [mesh]);
 
   useEffect(() => {
     noteScreen("plot: 3d view mounted", textureUri ? "photo" : "plain");
@@ -298,6 +324,15 @@ export function ViroMeshView({ mesh, routes = [], draft = [], onPick, hint, objU
         shadowsEnabled={false}
       />
       <View style={styles.touch} {...pan.panHandlers} />
+      <Pressable
+        style={styles.recenter}
+        onPress={() => {
+          frameMesh(mesh);
+          bumpView();
+        }}
+      >
+        <Text style={styles.recenterText}>Recenter</Text>
+      </Pressable>
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
@@ -307,6 +342,16 @@ const styles = StyleSheet.create({
   wrap: { flex: 1, minHeight: 240, backgroundColor: colors.bg },
   fill: { flex: 1 },
   touch: { ...StyleSheet.absoluteFill, backgroundColor: "transparent" },
+  recenter: {
+    position: "absolute",
+    top: 12,
+    right: 12,
+    backgroundColor: "rgba(18,20,16,0.78)",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  recenterText: { color: colors.chalk, fontWeight: "800", fontSize: 14 },
   hint: {
     position: "absolute",
     left: 12,

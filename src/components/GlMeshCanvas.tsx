@@ -1,14 +1,14 @@
 import { GLView, type ExpoWebGLRenderingContext } from "expo-gl";
 import { useEffect, useMemo, useState } from "react";
-import { PanResponder, StyleSheet, Text, View } from "react-native";
+import { PanResponder, Pressable, StyleSheet, Text, View } from "react-native";
 import type { Route, RoutePoint, Vector3 } from "../domain/types";
-import { diagonal, midpoint } from "../domain/vec";
 import { logError } from "../log";
 import { highestIndex, prepareMeshForDisplay, vertexCount } from "../mesh/prepareMesh";
 import type { SurfaceMesh } from "../mesh/types";
 import { colors } from "../theme/theme";
 import { ViewerFallback } from "./ViewerBoundary";
 import { lookAt, multiply, orbitEye, perspective, rayFromScreen } from "../viewer/math";
+import { clampPitch, frameOrbit, meshFrameKey, pinchDistance, smoothDistance } from "../viewer/orbit";
 import { rockColors, routeOverlay, type ColoredMesh } from "../viewer/overlay";
 import { raycastMesh } from "../viewer/raycast";
 
@@ -72,9 +72,16 @@ const session = {
   dirty: true,
   onPick: undefined as ((point: Vector3) => void) | undefined,
   moved: false,
+  pointers: 1,
   lastX: 0,
   lastY: 0,
-  span: 0,
+  framedKey: "",
+  minDistance: 0.2,
+  maxDistance: 40,
+  gesture: "none" as "none" | "pinch" | "pan",
+  pinchStartSpan: 0,
+  pinchStartDistance: 2.4,
+  pinchGoal: null as number | null,
   stop: null as (() => void) | null,
   onGlError: undefined as ((message: string) => void) | undefined,
 };
@@ -84,30 +91,50 @@ const pan = PanResponder.create({
   onMoveShouldSetPanResponder: () => true,
   onPanResponderGrant: (event) => {
     session.moved = false;
-    const touches = event.nativeEvent.touches;
-    if (touches.length >= 2) session.span = touchSpan(touches);
+    session.pointers = event.nativeEvent.touches.length;
+    session.gesture = "none";
+    session.pinchGoal = null;
+    session.pinchStartDistance = session.distance;
+    session.pinchStartSpan = 0;
+    if (event.nativeEvent.touches.length >= 2) {
+      session.pinchStartSpan = touchSpan(event.nativeEvent.touches);
+    }
     session.lastX = event.nativeEvent.locationX;
     session.lastY = event.nativeEvent.locationY;
   },
   onPanResponderMove: (event) => {
     const touches = event.nativeEvent.touches;
+    session.pointers = Math.max(session.pointers, touches.length);
     if (touches.length >= 2) {
+      if (session.pinchStartSpan <= 0) {
+        session.pinchStartSpan = touchSpan(touches);
+        session.pinchStartDistance = session.distance;
+      }
       const span = touchSpan(touches);
-      if (session.span > 0) session.distance = clamp(session.distance * (session.span / span), 0.25, 40);
-      session.span = span;
+      if (session.gesture === "pinch" || Math.abs(span - session.pinchStartSpan) > 8) {
+        session.gesture = "pinch";
+        const goal = pinchDistance(session.pinchStartDistance, session.pinchStartSpan, span, session.minDistance, session.maxDistance);
+        session.pinchGoal = goal;
+        session.distance = smoothDistance(session.distance, goal);
+      }
       session.moved = true;
       return;
     }
+    if (session.gesture === "pinch") return;
     const dx = event.nativeEvent.locationX - session.lastX;
     const dy = event.nativeEvent.locationY - session.lastY;
     if (Math.abs(dx) + Math.abs(dy) > 2) session.moved = true;
     session.yaw -= dx * 0.01;
-    session.pitch = clamp(session.pitch + dy * 0.008, -1.15, 1.15);
+    session.pitch = clampPitch(session.pitch + dy * 0.008);
     session.lastX = event.nativeEvent.locationX;
     session.lastY = event.nativeEvent.locationY;
   },
   onPanResponderRelease: (event) => {
-    if (session.moved || !session.onPick || !session.mesh) return;
+    if (session.gesture === "pinch" && session.pinchGoal != null) session.distance = session.pinchGoal;
+    const plot = !session.moved && session.pointers < 2;
+    session.gesture = "none";
+    session.pinchGoal = null;
+    if (!plot || !session.onPick || !session.mesh) return;
     const ray = rayFromScreen({
       touchX: event.nativeEvent.locationX,
       touchY: event.nativeEvent.locationY,
@@ -120,6 +147,11 @@ const pan = PanResponder.create({
     });
     const hit = raycastMesh(session.mesh, ray);
     if (hit) session.onPick(hit.point);
+  },
+  onPanResponderTerminate: () => {
+    if (session.gesture === "pinch" && session.pinchGoal != null) session.distance = session.pinchGoal;
+    session.gesture = "none";
+    session.pinchGoal = null;
   },
 });
 
@@ -137,12 +169,17 @@ export function GlMeshCanvas({ mesh, routes = EMPTY_ROUTES, draft = EMPTY_DRAFT,
   useEffect(() => {
     if (!safe) return;
     session.mesh = safe;
-    session.target = finiteTarget(safe);
-    const span = diagonal(safe.bounds);
-    session.distance = Number.isFinite(span) ? Math.max(0.6, span * 1.55) : 2.4;
-    session.yaw = 0.75;
-    session.pitch = 0.42;
     session.dirty = true;
+    const key = meshFrameKey(safe);
+    if (session.framedKey === key) return;
+    session.framedKey = key;
+    const frame = frameOrbit(safe.bounds);
+    session.target = frame.target;
+    session.yaw = frame.yaw;
+    session.pitch = frame.pitch;
+    session.distance = frame.distance;
+    session.minDistance = frame.minDistance;
+    session.maxDistance = frame.maxDistance;
   }, [safe]);
 
   useEffect(() => {
@@ -169,9 +206,25 @@ export function GlMeshCanvas({ mesh, routes = EMPTY_ROUTES, draft = EMPTY_DRAFT,
         session.width = event.nativeEvent.layout.width;
         session.height = event.nativeEvent.layout.height;
       }}
-      {...pan.panHandlers}
     >
-      <GLView style={styles.gl} pointerEvents="none" onContextCreate={start} />
+      <View style={styles.gl} {...pan.panHandlers}>
+        <GLView style={styles.gl} pointerEvents="none" onContextCreate={start} />
+      </View>
+      <Pressable
+        style={styles.recenter}
+        onPress={() => {
+          if (!safe) return;
+          const frame = frameOrbit(safe.bounds);
+          session.target = frame.target;
+          session.yaw = frame.yaw;
+          session.pitch = frame.pitch;
+          session.distance = frame.distance;
+          session.minDistance = frame.minDistance;
+          session.maxDistance = frame.maxDistance;
+        }}
+      >
+        <Text style={styles.recenterText}>Recenter</Text>
+      </Pressable>
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
@@ -261,13 +314,6 @@ function safeMesh(mesh: SurfaceMesh): SurfaceMesh | null {
     logError("prepare mesh", error, { vertices: mesh?.positions ? vertexCount(mesh) : 0 });
     return null;
   }
-}
-
-function finiteTarget(mesh: SurfaceMesh): Vector3 {
-  const { min, max } = mesh.bounds;
-  const values = [min?.x, min?.y, min?.z, max?.x, max?.y, max?.z];
-  if (values.some((value) => typeof value !== "number" || !Number.isFinite(value))) return { x: 0, y: 1, z: 0 };
-  return midpoint(min, max);
 }
 
 function link(gl: ExpoWebGLRenderingContext, vert: string, frag: string): WebGLProgram | null {
@@ -361,13 +407,19 @@ function touchSpan(touches: readonly { pageX: number; pageY: number }[]): number
   return Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
 const styles = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: colors.bg, minHeight: 240 },
   gl: { flex: 1 },
+  recenter: {
+    position: "absolute",
+    top: 12,
+    right: 12,
+    backgroundColor: "rgba(18,20,16,0.78)",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  recenterText: { color: colors.chalk, fontWeight: "800", fontSize: 14 },
   hint: {
     position: "absolute",
     left: 12,

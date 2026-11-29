@@ -176,7 +176,7 @@ export default function PlotScreen() {
             onModelError={() => {
               if (fallbackGlbUri) setUseFallback(true);
             }}
-            hint={glbUri && !useFallback ? "Photo model, in the scan's meters. One finger turns it all the way around. Two fingers pinch or slide. Double-tap recenters. Tap to plot." : "One finger turns it all the way around. Two fingers pinch or slide. Double-tap recenters. Tap to plot."}
+            hint={glbUri && !useFallback ? "Photo model, in the scan's meters. One finger turns it. Pinch zooms and stays. Two fingers slide. Tap to plot." : "One finger turns it. Pinch zooms and stays. Two fingers slide. Tap to plot."}
           />
         </ViewerBoundary>
       ) : (
