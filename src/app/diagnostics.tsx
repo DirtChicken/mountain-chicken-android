@@ -5,7 +5,8 @@ import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
 import { readMeshBuild, subscribeMeshBuild } from "../device/meshBuild";
 import { readTextureReport, subscribeTextureReport } from "../device/textureReport";
 import { readTrace, setSafeViewer, subscribeTrace } from "../device/diagnostics";
-import { readDetailJob, type DetailJobFile } from "../detail/job";
+import { readDetailJob, retryDetailUpload, type DetailJobFile } from "../detail/job";
+import { formatUploadStatus } from "../detail/policy";
 import { useLibrary } from "../state/useLibrary";
 import { colors, space } from "../theme/theme";
 
@@ -16,24 +17,26 @@ export default function DiagnosticsScreen() {
   const meshBuild = useSyncExternalStore(subscribeMeshBuild, readMeshBuild, readMeshBuild);
   const [showPhoto, setShowPhoto] = useState(false);
   const scans = useLibrary((state) => state.scans);
-  const [detail, setDetail] = useState<DetailJobFile | null>(null);
+  const [jobs, setJobs] = useState<{ name: string; meshUrl: string; job: DetailJobFile | null }[]>([]);
+  const [retryNote, setRetryNote] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    void (async () => {
-      for (const scan of scans) {
-        if (!scan.meshUrl) continue;
-        const job = await readDetailJob(scan.meshUrl);
-        if (job?.report) {
-          if (alive) setDetail(job);
-          return;
-        }
-      }
-      if (alive) setDetail(null);
-    })();
+    const load = () => {
+      void Promise.all(scans.map(async (scan) => {
+        if (!scan.meshUrl) return null;
+        return { name: scan.name, meshUrl: scan.meshUrl, job: await readDetailJob(scan.meshUrl) };
+      })).then((rows) => {
+        if (alive) setJobs(rows.filter((row): row is { name: string; meshUrl: string; job: DetailJobFile | null } => Boolean(row)));
+      });
+    };
+    load();
+    const timer = setInterval(load, 2000);
     return () => {
       alive = false;
+      clearInterval(timer);
     };
   }, [scans]);
+  const latest = jobs[0];
   return (
     <ScrollView contentContainerStyle={styles.body}>
       <Text style={styles.title}>Diagnostics</Text>
@@ -53,20 +56,26 @@ export default function DiagnosticsScreen() {
       <Text style={styles.label}>Saved face</Text>
       <Text style={styles.value}>{meshBuild ? `${meshBuild.source} · ${meshBuild.points} points · ${meshBuild.spacingMeters.toFixed(2)} m apart` : "No face saved this session"}</Text>
       {meshBuild ? <Text style={styles.bodyText}>{meshBuild.message}</Text> : null}
-      <Text style={styles.label}>High detail</Text>
-      {detail?.report ? (
-        <>
-          <Text style={styles.value}>{detail.status} · {detail.report.seconds}s · {(detail.report.glbBytes / 1_000_000).toFixed(1)} MB</Text>
-          <Text style={styles.meta}>
-            {detail.report.triangles.toLocaleString()} triangles · {detail.report.vertices.toLocaleString()} vertices · {detail.report.parts} pieces
-          </Text>
-          <Text style={styles.meta}>Texture {detail.report.texture}</Text>
-          <Text style={styles.bodyText}>{detail.report.options}</Text>
-          <Text style={styles.bodyText}>{detail.message}</Text>
-        </>
-      ) : (
-        <Text style={styles.bodyText}>No finished high-detail model on this phone yet. The next one records the NodeODM options, the time, and the GLB size.</Text>
-      )}
+      <Text style={styles.label}>High detail upload</Text>
+      {jobs.length === 0 ? <Text style={styles.bodyText}>No saved faces on this phone.</Text> : null}
+      {jobs.map((row) => (
+        <Text key={row.meshUrl} style={styles.bodyText}>
+          {row.name}: {formatUploadStatus(row.job)}
+          {row.job?.gateway ? `\nGateway: ${row.job.gateway}` : ""}
+          {row.job?.report ? `\n${row.job.report.triangles.toLocaleString()} triangles · ${(row.job.report.glbBytes / 1_000_000).toFixed(1)} MB · ${row.job.report.seconds}s` : ""}
+        </Text>
+      ))}
+      {latest ? (
+        <BigButton
+          label="Retry upload"
+          tone="slate"
+          onPress={() => {
+            void retryDetailUpload(latest.meshUrl).then(setRetryNote);
+          }}
+        />
+      ) : null}
+      {retryNote ? <Text style={styles.bodyText}>{retryNote}</Text> : null}
+      {latest?.job?.report?.options ? <Text style={styles.meta}>{latest.job.report.options}</Text> : null}
       <Text style={styles.label}>Face photo</Text>
       <Text style={styles.value}>{texture.keyframesCaptured} frames kept · {texture.keyframesUsed} used in the bake</Text>
       <Text style={styles.meta}>

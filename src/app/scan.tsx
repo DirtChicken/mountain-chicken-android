@@ -25,7 +25,8 @@ import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
 import { depthSourceLabel, noteMeshBuild } from "../device/meshBuild";
 import { medianSpacing } from "../mesh/faceGrid";
 import { spillFusionCheckpoint } from "../storage/fusionCheckpoint";
-import { runDetailJob, saveDetailPhotos } from "../detail/job";
+import { readUploadLine, runDetailJob, saveDetailPhotos, subscribeUploadLine } from "../detail/job";
+import { detailSaveChoice, MIN_DETAIL_PHOTOS, RECOMMENDED_DETAIL_PHOTOS } from "../detail/policy";
 import type { CoverageCell } from "../mesh/coverage";
 import { colors, space } from "../theme/theme";
 
@@ -35,6 +36,7 @@ export default function ScanScreen() {
   const refineParam = Array.isArray(params.refine) ? params.refine[0] : params.refine;
   const ar = isArAvailable();
   const depth = useSyncExternalStore(subscribeDepthReport, readDepthReport, readDepthReport);
+  const uploadLine = useSyncExternalStore(subscribeUploadLine, readUploadLine, readUploadLine);
   const [capture, setCapture] = useState<CaptureSnapshot>(getCaptureSnapshot);
   const refineScan = useLibrary((state) => state.scans.find((item) => item.id === refineParam));
   const [customName, setCustomName] = useState<string | null>(null);
@@ -181,17 +183,19 @@ export default function ScanScreen() {
           depthPointCount: choice.points.length,
           sampleSpacingMeters: spacing,
         });
-        const detailPhotos = isDetailMode() ? photos : [];
+        const upload = detailSaveChoice(isDetailMode(), photos.length);
         const meshUrl = useLibrary.getState().scans.find((item) => item.id === id)?.meshUrl;
-        setSaving(false);
-        setSavePhase(null);
-        router.replace(`/rock/${id}`);
-        if (detailPhotos.length > 0 && meshUrl) {
-          void saveDetailPhotos(meshUrl, detailPhotos)
-            .then(() => runDetailJob(meshUrl))
-            .catch(() => {
-              // The rough face is already saved. The rock screen retries the upload.
-            });
+        if ((upload === "upload" || upload === "warn-upload") && meshUrl) {
+          setSavePhase(`Queueing ${photos.length} photos for the PC…`);
+          await saveDetailPhotos(meshUrl, photos);
+          setSaving(false);
+          setSavePhase(null);
+          router.replace(`/rock/${id}`);
+          runDetailJob(meshUrl);
+        } else {
+          setSaving(false);
+          setSavePhase(null);
+          router.replace(`/rock/${id}`);
         }
       } catch (error) {
         Alert.alert("Could not save", error instanceof Error ? error.message : "Try again.");
@@ -261,6 +265,12 @@ export default function ScanScreen() {
           ) : null}
         </View>
         <View style={styles.bottom} pointerEvents="box-none">
+          {ar && capture.detail ? (
+            <Text style={styles.coaching}>
+              High detail: {capture.photoCount} photos. {MIN_DETAIL_PHOTOS} sends, {RECOMMENDED_DETAIL_PHOTOS} is a full walk.
+            </Text>
+          ) : null}
+          {uploadLine ? <Text style={styles.coaching}>{uploadLine}</Text> : null}
           {ar ? <Text style={styles.coaching}>{capture.coaching}</Text> : null}
           {ar && depth.mode !== "unknown" ? <Text style={styles.coaching}>{depth.message}</Text> : null}
           {match ? (
@@ -314,11 +324,28 @@ export default function ScanScreen() {
               disabled={saving}
               onPress={() => {
                 if (!showName) {
-                  if (isDetailMode() && getScanPhotos().length < 80) {
-                    Alert.alert("Need more overlap", `High detail keeps going until 80 sharp photos, and 150 is a full walk around. This pass has ${getScanPhotos().length}.`, [
-                      { text: "Keep scanning", style: "cancel" },
-                      { text: "Save the rough scan", onPress: () => { setDetailMode(false); setCapturePaused(true); setShowName(true); } },
-                    ]);
+                  const count = getScanPhotos().length;
+                  const choice = detailSaveChoice(isDetailMode(), count);
+                  if (choice === "warn-upload") {
+                    Alert.alert(
+                      "Fewer photos than a full walk",
+                      `${count} photos will still upload. About ${RECOMMENDED_DETAIL_PHOTOS} with overlap is better. 150 is a full circle.`,
+                      [
+                        { text: "Keep scanning", style: "cancel" },
+                        { text: "Upload these", onPress: () => { setCapturePaused(true); setShowName(true); } },
+                      ],
+                    );
+                    return;
+                  }
+                  if (choice === "too-few") {
+                    Alert.alert(
+                      "Not enough photos to send",
+                      `High detail sends from ${MIN_DETAIL_PHOTOS} photos. This pass has ${count}. The face can still be saved on the phone.`,
+                      [
+                        { text: "Keep scanning", style: "cancel" },
+                        { text: "Save the face only", onPress: () => { setDetailMode(false); setCapturePaused(true); setShowName(true); } },
+                      ],
+                    );
                     return;
                   }
                   setCapturePaused(true);

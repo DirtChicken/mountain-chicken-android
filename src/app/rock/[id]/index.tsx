@@ -4,7 +4,8 @@ import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-nati
 import { BigButton } from "../../../components/ui";
 import { noteScreen } from "../../../device/diagnostics";
 import { formatPlace, formatWhen, hasSavedLocation, openMaps } from "../../../device/maps";
-import { readDetailJob, runDetailJob, type DetailJobFile } from "../../../detail/job";
+import { readDetailJob, retryDetailUpload, runDetailJob, type DetailJobFile } from "../../../detail/job";
+import { formatUploadStatus } from "../../../detail/policy";
 import { useLibrary } from "../../../state/useLibrary";
 import { colors, space } from "../../../theme/theme";
 
@@ -69,18 +70,18 @@ export default function RockScreen() {
           About {span(scan).toFixed(1)} m across, measured in scan meters.
         </Text>
       ) : null}
-      {detailJob ? (
-        <Text style={styles.bodyText}>
-          High detail: {detailJob.message} {detailJob.progress ? `(${detailJob.progress}%)` : ""}
-        </Text>
-      ) : null}
+      <Text style={styles.bodyText}>
+        High detail upload: {formatUploadStatus(detailJob)}
+        {detailJob?.message ? ` ${detailJob.message}` : ""}
+      </Text>
+      {detailJob?.gateway ? <Text style={styles.meta}>Gateway: {detailJob.gateway}</Text> : null}
       {detailJob?.report ? (
         <Text style={styles.meta}>
           {detailJob.report.triangles.toLocaleString()} triangles · {(detailJob.report.glbBytes / 1_000_000).toFixed(1)} MB · {detailJob.report.seconds}s · {detailJob.report.texture}
         </Text>
       ) : null}
-      {detailJob?.status === "failed" && scan.meshUrl ? (
-        <BigButton label="Try the high detail upload again" tone="slate" onPress={() => runDetailJob(scan.meshUrl!)} />
+      {scan.meshUrl && detailJob?.status !== "complete" ? (
+        <BigButton label="Retry upload" tone="slate" onPress={() => { void retryDetailUpload(scan.meshUrl!); }} />
       ) : null}
       <BigButton label="View the model and plot" onPress={() => router.push(`/rock/${scan.id}/plot`)} />
       <BigButton label="Refine this scan" tone="sand" onPress={() => router.push(`/scan?refine=${scan.id}`)} />

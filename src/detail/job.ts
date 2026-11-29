@@ -1,11 +1,23 @@
 import { fromBase64 } from "../codec/base64";
 import type { ScanPhoto } from "../mesh/photo";
+import { formatUploadStatus, MIN_DETAIL_PHOTOS, type UploadPhase } from "./policy";
 import { probeGateway, normalizeGatewayUrl } from "./reach";
 import { similarityFromPairs, transformGlb, type AlignmentPair } from "./similarity";
 import { readDetailSettings } from "./settings";
 
 const CHUNK = 256 * 1024;
 const running = new Set<string>();
+let liveLine = "";
+const liveListeners = new Set<() => void>();
+
+export function subscribeUploadLine(listener: () => void): () => void {
+  liveListeners.add(listener);
+  return () => liveListeners.delete(listener);
+}
+
+export function readUploadLine(): string {
+  return liveLine;
+}
 
 export type DetailReport = {
   options: string;
@@ -24,6 +36,11 @@ export type DetailJobFile = {
   status: string;
   progress: number;
   message: string;
+  phase?: UploadPhase;
+  uploaded?: number;
+  total?: number;
+  taskId?: string | null;
+  gateway?: string;
   report?: DetailReport;
 };
 
@@ -31,6 +48,7 @@ type RemoteJob = {
   status: string;
   progress: number;
   message: string;
+  taskId?: string | null;
   report?: {
     options?: { name: string; value: string }[];
     seconds?: number;
@@ -71,13 +89,17 @@ export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Pr
   const poseFile = new File(dir, "poses.json");
   if (!poseFile.exists) poseFile.create();
   await poseFile.write(JSON.stringify(poses));
-  await writeJob(meshUrl, {
+  await publish(meshUrl, {
     meshUrl,
     jobId: null,
     names,
-    status: "collecting",
+    status: "queued",
+    phase: "queued",
+    uploaded: 0,
+    total: names.length,
     progress: 0,
-    message: `${names.length} photos are saved on the phone. Upload starts when the PC answers.`,
+    gateway: "",
+    message: `${names.length} photos are saved on the phone. Upload starts now.`,
   });
 }
 
@@ -103,21 +125,23 @@ async function work(meshUrl: string): Promise<void> {
   const job = await readDetailJob(meshUrl);
   if (!job) return;
   if (!settings.appKey) {
-    await writeJob(meshUrl, { ...job, message: "Add the PC app key in Settings, then open this rock again." });
+    await publish(meshUrl, {
+      phase: "waiting",
+      status: "waiting",
+      gateway: "Add the PC app key in Settings, then open this rock again.",
+      message: "Add the PC app key in Settings, then open this rock again.",
+    });
     return;
   }
   const base = normalizeGatewayUrl(settings.url);
   const probe = await probeGateway(base, settings.appKey);
-  if (settings.waitForLan && !probe.ok) {
-    await writeJob(meshUrl, {
-      ...job,
+  if (!probe.ok) {
+    await publish(meshUrl, {
+      phase: "waiting",
       status: "waiting",
+      gateway: probe.error,
       message: `${probe.error} Photos stay on the phone. Upload retries when the PC answers.`,
     });
-    return;
-  }
-  if (!probe.ok && probe.cleartextBlocked) {
-    await writeJob(meshUrl, { ...job, status: "waiting", message: probe.error });
     return;
   }
   const headers = { authorization: `Bearer ${settings.appKey}` };
@@ -126,7 +150,15 @@ async function work(meshUrl: string): Promise<void> {
     if (!jobId) {
       const created = await request(`${base}/v1/jobs`, { method: "POST", headers });
       jobId = (created as { id: string }).id;
-      await writeJob(meshUrl, { ...job, jobId, message: "Uploading photos." });
+      await publish(meshUrl, {
+        jobId,
+        phase: "uploading",
+        status: "queued",
+        uploaded: 0,
+        total: job.names.length,
+        gateway: "Job created.",
+        message: "Uploading photos.",
+      });
     }
     const { File } = await import("expo-file-system");
     const dir = new File(new File(meshUrl).parentDirectory, "detail");
@@ -143,15 +175,34 @@ async function work(meshUrl: string): Promise<void> {
         });
       }
       const done = job.names.indexOf(name) + 1;
-      await writeJob(meshUrl, { ...job, jobId, progress: Math.round((done / job.names.length) * 40), message: `Uploaded ${done} of ${job.names.length} photos.` });
+      await publish(meshUrl, {
+        jobId,
+        phase: "uploading",
+        status: "queued",
+        uploaded: done,
+        total: job.names.length,
+        progress: Math.round((done / job.names.length) * 40),
+        gateway: `Uploaded ${done} of ${job.names.length}.`,
+        message: `Uploading ${done} of ${job.names.length} photos.`,
+      });
     }
-    const remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as { status?: string };
+    const remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
     if (!remote.status || remote.status === "collecting") {
-      await request(`${base}/v1/jobs/${jobId}/start`, { method: "POST", headers });
+      const started = await request(`${base}/v1/jobs/${jobId}/start`, { method: "POST", headers }) as RemoteJob;
+      await publish(meshUrl, {
+        jobId,
+        taskId: started?.taskId ?? null,
+        phase: "submitted",
+        status: "queued",
+        progress: 40,
+        gateway: started?.message || "Submitted.",
+        message: `Submitted ${started?.taskId || jobId}.`,
+      });
     }
     let status = "running";
     let message = "The PC is building the textured rock.";
     let progress = 40;
+    let taskId: string | null = null;
     let report: DetailReport | undefined;
     while (status !== "complete" && status !== "failed") {
       await new Promise((resolve) => setTimeout(resolve, 4000));
@@ -159,20 +210,33 @@ async function work(meshUrl: string): Promise<void> {
       status = body.status;
       progress = 40 + Math.round((body.progress ?? 0) * 0.5);
       message = body.message || message;
+      taskId = body.taskId ?? taskId;
       report = slimReport(body.report) ?? report;
-      await writeJob(meshUrl, { ...job, jobId, status, progress, message, report });
+      await publish(meshUrl, {
+        jobId,
+        taskId,
+        phase: status === "failed" ? "failed" : "processing",
+        status,
+        progress,
+        gateway: body.message || message,
+        message,
+        report,
+      });
     }
     if (status !== "complete") return;
+    await publish(meshUrl, { jobId, taskId, phase: "downloading", status: "running", progress: 95, message: "Downloading the textured model." });
     const model = await fetch(`${base}/v1/jobs/${jobId}/model.glb`, { headers });
     if (!model.ok) throw new Error("The detailed model did not download");
     const alignment = await request(`${base}/v1/jobs/${jobId}/alignment.json`, { headers }) as { pairs?: AlignmentPair[] };
     const similarity = similarityFromPairs(alignment.pairs ?? []);
     if (!similarity || similarity.scale < 0.2 || similarity.scale > 5) {
-      await writeJob(meshUrl, {
-        ...job,
+      await publish(meshUrl, {
         jobId,
+        taskId,
+        phase: "failed",
         status: "failed",
         report,
+        gateway: "Alignment was rejected.",
         message: "The PC finished a model, but it could not be lined up with this scan. The rough model is still the one on screen.",
       });
       return;
@@ -182,20 +246,23 @@ async function work(meshUrl: string): Promise<void> {
     if (!detail.exists) detail.create();
     await detail.write(glb);
     const savedReport = report ? { ...report, glbBytes: glb.length } : report;
-    await writeJob(meshUrl, {
-      ...job,
+    await publish(meshUrl, {
       jobId,
+      taskId,
+      phase: "done",
       status: "complete",
       progress: 100,
       report: savedReport,
+      gateway: "Model downloaded.",
       message: `High detail model is lined up with this scan (scale ${similarity.scale.toFixed(2)}). Turn it all the way around. The rough mesh is still here if this one will not open.`,
     });
   } catch (error) {
-    const latest = await readDetailJob(meshUrl);
-    await writeJob(meshUrl, {
-      ...(latest ?? job),
+    const text = error instanceof Error ? error.message : "The PC could not be reached";
+    await publish(meshUrl, {
+      phase: "waiting",
       status: "waiting",
-      message: `${error instanceof Error ? error.message : "The PC could not be reached"}. Photos stay on the phone. Upload retries when the gateway answers.`,
+      gateway: text,
+      message: `${text}. Photos stay on the phone. Upload retries when the gateway answers.`,
     });
   }
 }
@@ -227,6 +294,67 @@ export async function resumeQueuedUploads(meshUrls: string[]): Promise<void> {
     const job = await readDetailJob(meshUrl);
     if (job && job.status !== "complete" && job.status !== "failed") runDetailJob(meshUrl);
   }
+}
+
+export async function retryDetailUpload(meshUrl: string): Promise<string> {
+  const existing = await readDetailJob(meshUrl);
+  if (existing?.status === "complete") return "This scan is already done.";
+  if (!existing) {
+    const photos = await detailPhotoNames(meshUrl);
+    if (photos.length < MIN_DETAIL_PHOTOS) {
+      const line = photos.length === 0
+        ? "Not queued. The source photos were not saved with this face. Finish turned High detail off below 80 photos, so the gateway was never called. Scan it again with High detail on."
+        : `Not queued. Only ${photos.length} source photos are on disk, and ${MIN_DETAIL_PHOTOS} are required.`;
+      liveLine = line;
+      liveListeners.forEach((listener) => listener());
+      return line;
+    }
+    await publish(meshUrl, {
+      jobId: null,
+      names: photos,
+      status: "queued",
+      phase: "queued",
+      uploaded: 0,
+      total: photos.length,
+      progress: 0,
+      gateway: "",
+      message: `${photos.length} photos were already on the phone. Upload starts now.`,
+    });
+  } else if (existing.status === "failed") {
+    await publish(meshUrl, { status: "waiting", phase: "waiting", message: "Trying the upload again." });
+  }
+  runDetailJob(meshUrl);
+  return "Upload started.";
+}
+
+async function detailPhotoNames(meshUrl: string): Promise<string[]> {
+  try {
+    const { Directory, File } = await import("expo-file-system");
+    const dir = new Directory(new File(meshUrl).parentDirectory, "detail");
+    if (!dir.exists) return [];
+    return dir.list()
+      .map((item) => item.name)
+      .filter((name) => name.endsWith(".jpg"))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+async function publish(meshUrl: string, patch: Partial<DetailJobFile>): Promise<DetailJobFile> {
+  const current = await readDetailJob(meshUrl);
+  const next: DetailJobFile = {
+    meshUrl,
+    jobId: null,
+    names: [],
+    status: "queued",
+    progress: 0,
+    message: "",
+    ...current,
+    ...patch,
+  };
+  await writeJob(meshUrl, next);
+  return next;
 }
 
 async function request(url: string, init: RequestInit): Promise<unknown> {
@@ -270,4 +398,6 @@ async function writeJob(meshUrl: string, job: DetailJobFile): Promise<void> {
   const file = new File(dir, "job.json");
   if (!file.exists) file.create();
   await file.write(JSON.stringify(job));
+  liveLine = formatUploadStatus(job);
+  liveListeners.forEach((listener) => listener());
 }
