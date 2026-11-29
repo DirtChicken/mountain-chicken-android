@@ -17,11 +17,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 object DepthSampler {
   private val gate = Any()
   private val depthBusy = AtomicBoolean(false)
+  private val listenerInstalled = AtomicBoolean(false)
+  @Volatile private var latestPacked: FloatArray? = null
+  @Volatile private var latestAt = 0L
 
-  fun captureColor(activity: Activity): Map<String, Any> = readFrame(activity, wantColor = true)
+  fun captureColor(activity: Activity): Map<String, Any> {
+    val native = readOnCameraThread(activity, wantColor = true)
+    if (native != null && native["jpegBase64"] is String) return native
+    return readFrame(activity, wantColor = true)
+  }
 
   fun sample(activity: Activity): Map<String, Any> {
-    val native = readOnCameraThread(activity)
+    val native = readOnCameraThread(activity, wantColor = false)
     if (native != null) return native
     return readFrame(activity, wantColor = false)
   }
@@ -30,13 +37,17 @@ object DepthSampler {
    * Viro stores the ARCore session as a native pointer, so the Java Frame walk
    * never sees a frame. Read the frame Viro just updated, on the GL thread.
    */
-  private fun readOnCameraThread(activity: Activity): Map<String, Any>? {
+  private fun readOnCameraThread(activity: Activity, wantColor: Boolean): Map<String, Any>? {
     val root = activity.window?.decorView ?: return null
     val ar = findNamed(root, "com.viro.core.ViroViewARCore") ?: return null
     val ref = rendererRef(ar)
-    if (ref == 0L) return null
+    if (ref == 0L) return skipped("no session: Viro's renderer pointer is missing")
     val surface = ar.javaClass.methods.firstOrNull { it.name == "getSurfaceView" && it.parameterCount == 0 }?.invoke(ar) as? GLSurfaceView
       ?: return skipped("The camera surface is not ready.")
+    installFrameListener(ar, surface, ref)
+    if (!wantColor && System.nanoTime() - latestAt < 250_000_000L && latestPacked != null) {
+      return pointsFrom(latestPacked)
+    }
     if (!depthBusy.compareAndSet(false, true)) {
       return skipped("NotYetAvailableException: a depth read is already running")
     }
@@ -46,7 +57,11 @@ object DepthSampler {
     try {
       surface.queueEvent {
         try {
-          packed = DepthNative.read(ref)
+          packed = DepthNative.read(ref, if (wantColor) 1 else 0)
+          if (!wantColor) {
+            latestPacked = packed
+            latestAt = System.nanoTime()
+          }
         } catch (error: Throwable) {
           failure = "${error.javaClass.simpleName}: ${error.message ?: "depth read failed"}"
         } finally {
@@ -63,7 +78,46 @@ object DepthSampler {
     }
     val error = failure
     if (error != null) return skipped(error)
-    return pointsFrom(packed)
+    return pointsFrom(packed, wantColor)
+  }
+
+  /** Viro calls this before drawFrame, on the same thread that updates the ARCore frame. */
+  private fun installFrameListener(ar: View, surface: GLSurfaceView, ref: Long) {
+    if (!listenerInstalled.compareAndSet(false, true)) return
+    surface.queueEvent {
+      try {
+        val field = ar.javaClass.declaredFields.firstOrNull { it.name == "mFrameListeners" } ?: return@queueEvent
+        field.isAccessible = true
+        val list = field.get(ar) as? MutableList<Any> ?: return@queueEvent
+        val face = Class.forName("com.viro.core.FrameListener")
+        var proxy: Any? = null
+        proxy = java.lang.reflect.Proxy.newProxyInstance(ar.javaClass.classLoader, arrayOf(face)) { _, method, args ->
+          when (method.name) {
+            "onDrawFrame" -> {
+              val now = System.nanoTime()
+              if (now - latestAt > 100_000_000L && depthBusy.compareAndSet(false, true)) {
+                try {
+                  latestPacked = DepthNative.read(ref, 0)
+                  latestAt = now
+                } catch (_: Throwable) {
+                  // The next explicit read reports the exception.
+                } finally {
+                  depthBusy.set(false)
+                }
+              }
+              null
+            }
+            "hashCode" -> System.identityHashCode(proxy)
+            "equals" -> args?.getOrNull(0) === proxy
+            "toString" -> "mc-depth-frame"
+            else -> null
+          }
+        }
+        list.add(proxy)
+      } catch (_: Throwable) {
+        listenerInstalled.set(false)
+      }
+    }
   }
 
   private fun rendererRef(view: View): Long {
@@ -81,16 +135,37 @@ object DepthSampler {
     return 0L
   }
 
-  private fun pointsFrom(packed: FloatArray?): Map<String, Any> {
+  private fun pointsFrom(packed: FloatArray?, wantColor: Boolean = false): Map<String, Any> {
     if (packed == null || packed.size < 3) return skipped("The depth read returned nothing.")
     val status = packed[0].toInt()
     val source = when (packed[1].toInt()) {
       1 -> "arcore-raw"
       2 -> "arcore-smooth"
+      3 -> "arcore-color"
       else -> "none"
     }
     val count = packed[2].toInt()
-    if (status != 0 || count <= 0) return skipped(statusText(status))
+    val noted = DepthNative.detail().ifBlank { statusText(status) }
+    if (wantColor && source == "arcore-color") {
+      val jpeg = DepthNative.jpeg()
+      val meta = DepthNative.colorMeta()
+      if (jpeg.isNotEmpty() && meta.size >= 22) {
+        return mapOf(
+          "success" to true,
+          "jpegBase64" to Base64.encodeToString(jpeg, Base64.NO_WRAP),
+          "width" to meta[0].toInt(),
+          "height" to meta[1].toInt(),
+          "fx" to meta[2],
+          "fy" to meta[3],
+          "cx" to meta[4],
+          "cy" to meta[5],
+          "worldFromCamera" to meta.copyOfRange(6, 22).toList(),
+          "source" to "arcore-frame",
+          "bytes" to jpeg.size,
+        )
+      }
+    }
+    if (status != 0 || count <= 0) return skipped(noted)
     val points = ArrayList<Map<String, Float>>(count)
     var index = 3
     while (index + 2 < packed.size && points.size < count) {
@@ -112,7 +187,8 @@ object DepthSampler {
     -12 -> "NotYetAvailableException: depth image is not ready for this frame"
     -11 -> "ResourceExhaustedException: too many ARCore images are still open"
     -100 -> "The ARCore session has not started"
-    -101 -> "The ARCore frame has not been updated yet"
+    -101 -> "null frame: session.update has not filled the current ARCore frame"
+    -107 -> "DepthMode is disabled on Viro's session"
     -102 -> "NotYetAvailableException: this depth image had no points in range"
     -103 -> "ARCore depth symbols are not loaded"
     -104 -> "The camera intrinsics are not ready"

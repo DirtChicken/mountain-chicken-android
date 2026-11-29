@@ -52,7 +52,7 @@ export function applyDepthFrame(current: DepthReport, frame: DepthFrame): DepthR
   if (stillFlowing) {
     return {
       ...current,
-      mode: current.mode === "unknown" || current.mode === "waiting" ? "hit-test" : current.mode,
+      mode: current.mode === "unknown" || current.mode === "waiting" || current.mode === "unavailable" ? "hit-test" : current.mode,
       source: current.source === "none" ? "hit-test" : current.source,
       misses: 0,
       lastError: error,
