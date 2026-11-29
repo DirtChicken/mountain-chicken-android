@@ -40,6 +40,7 @@ export default function ScanScreen() {
   const [customName, setCustomName] = useState<string | null>(null);
   const name = customName ?? refineScan?.name ?? "East face";
   const [saving, setSaving] = useState(false);
+  const [savePhase, setSavePhase] = useState<string | null>(null);
   const [showName, setShowName] = useState(false);
   const [match, setMatch] = useState<Recognition | null>(null);
   const [extendId, setExtendId] = useState<string | null>(refineParam ?? null);
@@ -126,6 +127,7 @@ export default function ScanScreen() {
     }
     const go = async () => {
       setSaving(true);
+      setSavePhase("Saving the face on this phone…");
       await new Promise((resolve) => setTimeout(resolve, 40));
       try {
         const mesh = reconstructSurface(choice.points, { voxelSize: 0.018, maxAxis: 96 });
@@ -179,18 +181,23 @@ export default function ScanScreen() {
           depthPointCount: choice.points.length,
           sampleSpacingMeters: spacing,
         });
-        if (isDetailMode()) {
-          const saved = useLibrary.getState().scans.find((item) => item.id === id);
-          if (saved?.meshUrl) {
-            await saveDetailPhotos(saved.meshUrl, photos);
-            runDetailJob(saved.meshUrl);
-          }
-        }
+        const detailPhotos = isDetailMode() ? photos : [];
+        const meshUrl = useLibrary.getState().scans.find((item) => item.id === id)?.meshUrl;
+        setSaving(false);
+        setSavePhase(null);
         router.replace(`/rock/${id}`);
+        if (detailPhotos.length > 0 && meshUrl) {
+          void saveDetailPhotos(meshUrl, detailPhotos)
+            .then(() => runDetailJob(meshUrl))
+            .catch(() => {
+              // The rough face is already saved. The rock screen retries the upload.
+            });
+        }
       } catch (error) {
         Alert.alert("Could not save", error instanceof Error ? error.message : "Try again.");
       } finally {
         setSaving(false);
+        setSavePhase(null);
       }
     };
     if (choice.warning) {
@@ -205,6 +212,7 @@ export default function ScanScreen() {
 
   const savePractice = async () => {
     setSaving(true);
+    setSavePhase("practice");
     try {
       const { mesh, points } = practiceBoulder();
       const id = await saveMeshScan({
@@ -223,6 +231,7 @@ export default function ScanScreen() {
       Alert.alert("Could not build the practice boulder", error instanceof Error ? error.message : "Try again.");
     } finally {
       setSaving(false);
+      setSavePhase(null);
     }
   };
 
@@ -301,7 +310,7 @@ export default function ScanScreen() {
           ) : null}
           {ar ? (
             <BigButton
-              label={saving ? "Building the model…" : showName ? (extendId ? `Fuse into ${name}` : "Save this face") : "Finish scan"}
+              label={saving ? (savePhase && savePhase !== "practice" ? savePhase : "Saving the face on this phone…") : showName ? (extendId ? `Fuse into ${name}` : "Save this face") : "Finish scan"}
               disabled={saving}
               onPress={() => {
                 if (!showName) {
@@ -321,7 +330,7 @@ export default function ScanScreen() {
             />
           ) : null}
           <BigButton
-            label={saving ? "Working…" : "Use a practice boulder"}
+            label={savePhase === "practice" ? "Working…" : "Use a practice boulder"}
             tone="slate"
             disabled={saving}
             onPress={() => void savePractice()}

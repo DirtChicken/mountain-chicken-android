@@ -38,13 +38,12 @@ object DepthSampler {
    * never sees a frame. Read the frame Viro just updated, on the GL thread.
    */
   private fun readOnCameraThread(activity: Activity, wantColor: Boolean): Map<String, Any>? {
-    val root = activity.window?.decorView ?: return null
-    val ar = findNamed(root, "com.viro.core.ViroViewARCore") ?: return null
+    val ar = findArView(activity) ?: return null
     val ref = rendererRef(ar)
     if (ref == 0L) return skipped("no session: Viro's renderer pointer is missing")
     val surface = ar.javaClass.methods.firstOrNull { it.name == "getSurfaceView" && it.parameterCount == 0 }?.invoke(ar) as? GLSurfaceView
       ?: return skipped("The camera surface is not ready.")
-    installFrameListener(ar, surface, ref)
+    installFrameListener(ar, surface)
     if (!wantColor && System.nanoTime() - latestAt < 250_000_000L && latestPacked != null) {
       return pointsFrom(latestPacked)
     }
@@ -58,7 +57,7 @@ object DepthSampler {
       surface.queueEvent {
         try {
           packed = DepthNative.read(ref, if (wantColor) 1 else 0)
-          if (!wantColor) {
+          if (!wantColor && packed != null && packed.size >= 3 && packed[0].toInt() == 0) {
             latestPacked = packed
             latestAt = System.nanoTime()
           }
@@ -82,7 +81,7 @@ object DepthSampler {
   }
 
   /** Viro calls this before drawFrame, on the same thread that updates the ARCore frame. */
-  private fun installFrameListener(ar: View, surface: GLSurfaceView, ref: Long) {
+  private fun installFrameListener(ar: View, surface: GLSurfaceView) {
     if (!listenerInstalled.compareAndSet(false, true)) return
     surface.queueEvent {
       try {
@@ -95,10 +94,14 @@ object DepthSampler {
           when (method.name) {
             "onDrawFrame" -> {
               val now = System.nanoTime()
-              if (now - latestAt > 100_000_000L && depthBusy.compareAndSet(false, true)) {
+              val ref = rendererRef(ar)
+              if (ref != 0L && now - latestAt > 100_000_000L && depthBusy.compareAndSet(false, true)) {
                 try {
-                  latestPacked = DepthNative.read(ref, 0)
-                  latestAt = now
+                  val packed = DepthNative.read(ref, 0)
+                  if (packed.size >= 3 && packed[0].toInt() == 0) {
+                    latestPacked = packed
+                    latestAt = now
+                  }
                 } catch (_: Throwable) {
                   // The next explicit read reports the exception.
                 } finally {
@@ -118,6 +121,15 @@ object DepthSampler {
         listenerInstalled.set(false)
       }
     }
+  }
+
+  private fun findArView(activity: Activity): View? {
+    val root = activity.window?.decorView ?: return null
+    findNamed(root, "com.viro.core.ViroViewARCore")?.let { return it }
+    val navigator = findNamed(root, "com.viromedia.bridge.component.VRTARSceneNavigator") ?: return null
+    val arView = navigator.javaClass.methods.firstOrNull { it.name == "getARView" && it.parameterCount == 0 }?.invoke(navigator) as? View
+    if (arView != null) return arView
+    return navigator.javaClass.methods.firstOrNull { it.name == "getViroView" && it.parameterCount == 0 }?.invoke(navigator) as? View
   }
 
   private fun rendererRef(view: View): Long {

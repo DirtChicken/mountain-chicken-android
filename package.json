@@ -1,6 +1,6 @@
 {
   "name": "mountain-chicken",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "main": "expo-router/entry",
   "dependencies": {
     "@reactvision/react-viro": "^3.3.0",

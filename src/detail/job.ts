@@ -78,7 +78,11 @@ async function work(meshUrl: string): Promise<void> {
     return;
   }
   if (!(await lanReady(settings.url, settings.waitForLan))) {
-    await writeJob(meshUrl, { ...job, message: "Waiting for Wi-Fi or the Teleport VPN. The PC has to answer before the photos leave the phone." });
+    await writeJob(meshUrl, {
+      ...job,
+      status: "waiting",
+      message: "The PC is not reachable. Photos stay on the phone and this rock is saved. Upload retries on Wi-Fi or Teleport.",
+    });
     return;
   }
   const base = settings.url.replace(/\/$/, "");
@@ -151,8 +155,8 @@ async function work(meshUrl: string): Promise<void> {
     const latest = await readDetailJob(meshUrl);
     await writeJob(meshUrl, {
       ...(latest ?? job),
-      status: "failed",
-      message: error instanceof Error ? error.message : "The upload stopped. Open the rock again to resume.",
+      status: "waiting",
+      message: `${error instanceof Error ? error.message : "The PC could not be reached"}. Photos stay on the phone. Upload retries when the gateway answers.`,
     });
   }
 }

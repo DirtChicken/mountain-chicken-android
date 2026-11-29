@@ -179,11 +179,14 @@ bool pairFrom(void* sessionObject, Found& found) {
 
 Found findSession(jlong nativeRef, std::string& why) {
   Found found;
-  if (nativeRef < 0x10000) {
+  // Android tags the top byte of heap pointers (Scudo / MTE). As a signed
+  // jlong those addresses are negative, so a signed compare treats a live
+  // renderer pointer as empty and never reads the session.
+  if (static_cast<uint64_t>(nativeRef) < 0x10000ull) {
     why = "no session: Viro renderer pointer is empty";
     return found;
   }
-  void* box = reinterpret_cast<void*>(nativeRef);
+  void* box = reinterpret_cast<void*>(static_cast<uintptr_t>(nativeRef));
   void* fromShared = plausible(box) ? readAt<void*>(box, 0) : nullptr;
   void* renderer = nullptr;
   int kind = -1;
