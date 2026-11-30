@@ -1,10 +1,9 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ArScanView } from "../ar/ArScanView";
 import { isArAvailable } from "../ar/availability";
-import { BigButton } from "../components/ui";
 import { practiceBoulder } from "../mesh/practiceBoulder";
 import { reconstructSurface } from "../mesh/reconstruct";
 import { chooseMeshPoints } from "../mesh/samples";
@@ -25,7 +24,7 @@ import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
 import { depthSourceLabel, noteMeshBuild } from "../device/meshBuild";
 import { medianSpacing } from "../mesh/faceGrid";
 import { spillFusionCheckpoint } from "../storage/fusionCheckpoint";
-import { readUploadLine, runDetailJob, saveDetailPhotos, subscribeUploadLine } from "../detail/job";
+import { clearUploadLine, runDetailJob, saveDetailPhotos } from "../detail/job";
 import { detailSaveChoice, MIN_DETAIL_PHOTOS, RECOMMENDED_DETAIL_PHOTOS } from "../detail/policy";
 import type { CoverageCell } from "../mesh/coverage";
 import { colors, space } from "../theme/theme";
@@ -36,7 +35,9 @@ export default function ScanScreen() {
   const refineParam = Array.isArray(params.refine) ? params.refine[0] : params.refine;
   const ar = isArAvailable();
   const depth = useSyncExternalStore(subscribeDepthReport, readDepthReport, readDepthReport);
-  const uploadLine = useSyncExternalStore(subscribeUploadLine, readUploadLine, readUploadLine);
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const [tipsOpen, setTipsOpen] = useState(false);
   const [capture, setCapture] = useState<CaptureSnapshot>(getCaptureSnapshot);
   const refineScan = useLibrary((state) => state.scans.find((item) => item.id === refineParam));
   const [customName, setCustomName] = useState<string | null>(null);
@@ -52,6 +53,7 @@ export default function ScanScreen() {
   const basePose = useRef<Mat4 | null>(null);
 
   useEffect(() => {
+    clearUploadLine();
     resetCapture();
     clearPlacedMesh();
     const timer = setInterval(() => setCapture(getCaptureSnapshot()), 300);
@@ -239,6 +241,16 @@ export default function ScanScreen() {
     }
   };
 
+  const statusLine = ar
+    ? `${capture.paused ? "paused" : capture.tracking} · ${capture.photoCount} photos · ${depth.samplesPerSec}/s · ${depth.mode === "unknown" ? "depth" : depth.mode}`
+    : "AR camera is not in this install";
+  const bottomInset = insets.bottom > 0 ? insets.bottom : Platform.OS === "android" ? 48 : 16;
+  const finishLabel = saving
+    ? (savePhase && savePhase !== "practice" ? savePhase : "Saving…")
+    : showName
+      ? (extendId ? `Fuse into ${name}` : "Save this face")
+      : "Finish";
+
   return (
     <View style={styles.fill}>
       {ar ? <ArScanView /> : (
@@ -249,133 +261,186 @@ export default function ScanScreen() {
           </Text>
         </View>
       )}
-      <SafeAreaView style={styles.overlay} pointerEvents="box-none">
-        <View style={styles.top} pointerEvents="box-none">
-          <Pressable onPress={() => router.back()} style={styles.back}><Text style={styles.backText}>Back</Text></Pressable>
+      <View style={styles.overlay} pointerEvents="box-none">
+        <View style={[styles.top, { paddingTop: insets.top + 8 }]} pointerEvents="box-none">
+          <View style={styles.topRow}>
+            <Pressable onPress={() => router.back()} style={styles.back}><Text style={styles.backText}>Back</Text></Pressable>
+            <Pressable onPress={() => setTipsOpen((open) => !open)} style={styles.back}>
+              <Text style={styles.backText}>{tipsOpen ? "Hide tips" : "Tips"}</Text>
+            </Pressable>
+          </View>
           {ar ? (
             <View style={styles.badge}>
-              <Text style={styles.badgeText}>
-                {capture.paused ? "paused" : capture.tracking} · {capture.depthCount} depth · {depth.samplesPerSec}/s · {depth.mode} · {capture.photoCount} photos
-              </Text>
-              {capture.detail ? <OrbitRing filled={capture.orbit} /> : <CoverageMap cells={capture.coverage} />}
+              <Text style={styles.badgeText} numberOfLines={2}>{statusLine}</Text>
+              {capture.detail ? <SectorRow filled={capture.orbit} /> : null}
+              {refineParam ? <Text style={styles.tipText}>Refining {name}. New passes stay in this scan.</Text> : null}
+              {tipsOpen ? (
+                <ScrollView style={{ maxHeight: Math.min(200, Math.round(windowHeight * 0.28)) }}>
+                  <View style={styles.tips}>
+                    {capture.detail ? <OrbitRing filled={capture.orbit} /> : <CoverageMap cells={capture.coverage} />}
+                    <Text style={styles.tipText}>
+                      {capture.detail
+                        ? `${capture.coaching} ${MIN_DETAIL_PHOTOS} photos send. ${RECOMMENDED_DETAIL_PHOTOS} is a full walk.`
+                        : capture.coaching}
+                    </Text>
+                    {depth.mode !== "unknown" ? <Text style={styles.tipText}>{depth.message}</Text> : null}
+                  </View>
+                </ScrollView>
+              ) : null}
             </View>
-          ) : null}
-          {refineParam ? (
-            <Text style={styles.coaching}>Refining {name}. New passes stay in this scan once the rock is recognized.</Text>
           ) : null}
         </View>
-        <View style={styles.bottom} pointerEvents="box-none">
-          {ar && capture.detail ? (
-            <Text style={styles.coaching}>
-              High detail: {capture.photoCount} photos. {MIN_DETAIL_PHOTOS} sends, {RECOMMENDED_DETAIL_PHOTOS} is a full walk.
-            </Text>
-          ) : null}
-          {uploadLine ? <Text style={styles.coaching}>{uploadLine}</Text> : null}
-          {ar ? <Text style={styles.coaching}>{capture.coaching}</Text> : null}
-          {ar && depth.mode !== "unknown" ? <Text style={styles.coaching}>{depth.message}</Text> : null}
-          {match ? (
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>
-                {match.confidence === "high" ? "Recognized" : "Maybe"} {match.name}. {match.inliers} marks agree. No signal needed.
-              </Text>
-              <View style={styles.row}>
-                <Pressable onPress={() => { twist.current -= 0.12; void placeMatch(match, twist.current); }}><Text style={styles.backText}>Twist left</Text></Pressable>
-                <Pressable onPress={() => { twist.current += 0.12; void placeMatch(match, twist.current); }}><Text style={styles.backText}>Twist right</Text></Pressable>
-                <Pressable onPress={() => { setExtendId(match.scanId); setShowName(true); }}><Text style={styles.backText}>Add to this rock</Text></Pressable>
-                <Pressable onPress={() => { setMatch(null); setExtendId(null); clearPlacedMesh(); }}><Text style={styles.backText}>Not this rock</Text></Pressable>
+        <View style={styles.spacer} pointerEvents="none" />
+        <View style={[styles.dock, { paddingBottom: bottomInset + 8 }]} pointerEvents="box-none">
+          <ScrollView style={styles.dockExtra} contentContainerStyle={styles.dockExtraBody} keyboardShouldPersistTaps="handled">
+            {match ? (
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>
+                  {match.confidence === "high" ? "Recognized" : "Maybe"} {match.name}. {match.inliers} marks agree.
+                </Text>
+                <View style={styles.row}>
+                  <Pressable onPress={() => { twist.current -= 0.12; void placeMatch(match, twist.current); }}><Text style={styles.backText}>Twist left</Text></Pressable>
+                  <Pressable onPress={() => { twist.current += 0.12; void placeMatch(match, twist.current); }}><Text style={styles.backText}>Twist right</Text></Pressable>
+                  <Pressable onPress={() => { setExtendId(match.scanId); setShowName(true); }}><Text style={styles.backText}>Add to this rock</Text></Pressable>
+                  <Pressable onPress={() => { setMatch(null); setExtendId(null); clearPlacedMesh(); }}><Text style={styles.backText}>Not this rock</Text></Pressable>
+                </View>
               </View>
+            ) : null}
+            {showName || !ar ? (
+              <TextInput
+                value={name}
+                onChangeText={setCustomName}
+                placeholder="Name this face"
+                placeholderTextColor={colors.muted}
+                style={styles.input}
+              />
+            ) : null}
+          </ScrollView>
+          <View style={styles.controls}>
+            {ar ? (
+              <DockButton
+                label={capture.detail ? `High detail · ${capture.photoCount}/150` : "High detail off"}
+                tone={capture.detail ? "sand" : "slate"}
+                disabled={saving}
+                onPress={() => setDetailMode(!capture.detail)}
+              />
+            ) : null}
+            <View style={styles.controlRow}>
+              {ar ? (
+                <DockButton
+                  label={capture.paused && !showName ? "Resume" : "Pause"}
+                  tone="slate"
+                  grow
+                  disabled={saving}
+                  onPress={() => {
+                    if (capture.paused) {
+                      setCapturePaused(false);
+                      setShowName(false);
+                    } else {
+                      setCapturePaused(true);
+                    }
+                  }}
+                />
+              ) : null}
+              {ar ? (
+                <DockButton
+                  label={finishLabel}
+                  grow
+                  disabled={saving}
+                  onPress={() => {
+                    if (!showName) {
+                      const count = getScanPhotos().length;
+                      const choice = detailSaveChoice(isDetailMode(), count);
+                      if (choice === "warn-upload") {
+                        Alert.alert(
+                          "Fewer photos than a full walk",
+                          `${count} photos will still upload. About ${RECOMMENDED_DETAIL_PHOTOS} with overlap is better. 150 is a full circle.`,
+                          [
+                            { text: "Keep scanning", style: "cancel" },
+                            { text: "Upload these", onPress: () => { setCapturePaused(true); setShowName(true); } },
+                          ],
+                        );
+                        return;
+                      }
+                      if (choice === "too-few") {
+                        Alert.alert(
+                          "Not enough photos to send",
+                          `High detail sends from ${MIN_DETAIL_PHOTOS} photos. This pass has ${count}. The face can still be saved on the phone.`,
+                          [
+                            { text: "Keep scanning", style: "cancel" },
+                            { text: "Save the face only", onPress: () => { setDetailMode(false); setCapturePaused(true); setShowName(true); } },
+                          ],
+                        );
+                        return;
+                      }
+                      setCapturePaused(true);
+                      setShowName(true);
+                      return;
+                    }
+                    void saveReal();
+                  }}
+                />
+              ) : null}
             </View>
-          ) : null}
-          {showName || !ar ? (
-            <TextInput
-              value={name}
-              onChangeText={setCustomName}
-              placeholder="Name this face"
-              placeholderTextColor={colors.muted}
-              style={styles.input}
-            />
-          ) : null}
-          {ar ? (
-            <BigButton
-              label={capture.detail ? `High detail · ${capture.photoCount}/150` : "High detail off"}
-              tone={capture.detail ? "sand" : "slate"}
-              disabled={saving}
-              onPress={() => setDetailMode(!capture.detail)}
-            />
-          ) : null}
-          {ar ? (
-            <BigButton
-              label={capture.paused && !showName ? "Resume" : "Pause"}
+            <DockButton
+              label={savePhase === "practice" ? "Working…" : "Practice boulder"}
               tone="slate"
               disabled={saving}
-              onPress={() => {
-                if (capture.paused) {
-                  setCapturePaused(false);
-                  setShowName(false);
-                } else {
-                  setCapturePaused(true);
-                }
-              }}
+              onPress={() => void savePractice()}
             />
-          ) : null}
-          {ar ? (
-            <BigButton
-              label={saving ? (savePhase && savePhase !== "practice" ? savePhase : "Saving the face on this phone…") : showName ? (extendId ? `Fuse into ${name}` : "Save this face") : "Finish scan"}
-              disabled={saving}
-              onPress={() => {
-                if (!showName) {
-                  const count = getScanPhotos().length;
-                  const choice = detailSaveChoice(isDetailMode(), count);
-                  if (choice === "warn-upload") {
-                    Alert.alert(
-                      "Fewer photos than a full walk",
-                      `${count} photos will still upload. About ${RECOMMENDED_DETAIL_PHOTOS} with overlap is better. 150 is a full circle.`,
-                      [
-                        { text: "Keep scanning", style: "cancel" },
-                        { text: "Upload these", onPress: () => { setCapturePaused(true); setShowName(true); } },
-                      ],
-                    );
-                    return;
-                  }
-                  if (choice === "too-few") {
-                    Alert.alert(
-                      "Not enough photos to send",
-                      `High detail sends from ${MIN_DETAIL_PHOTOS} photos. This pass has ${count}. The face can still be saved on the phone.`,
-                      [
-                        { text: "Keep scanning", style: "cancel" },
-                        { text: "Save the face only", onPress: () => { setDetailMode(false); setCapturePaused(true); setShowName(true); } },
-                      ],
-                    );
-                    return;
-                  }
-                  setCapturePaused(true);
-                  setShowName(true);
-                  return;
-                }
-                void saveReal();
-              }}
-            />
-          ) : null}
-          <BigButton
-            label={savePhase === "practice" ? "Working…" : "Use a practice boulder"}
-            tone="slate"
-            disabled={saving}
-            onPress={() => void savePractice()}
-          />
+          </View>
         </View>
-      </SafeAreaView>
+      </View>
+    </View>
+  );
+}
+
+function DockButton({
+  label,
+  onPress,
+  tone = "copper",
+  disabled,
+  grow,
+}: {
+  label: string;
+  onPress: () => void;
+  tone?: "copper" | "sand" | "slate";
+  disabled?: boolean;
+  grow?: boolean;
+}) {
+  const background = tone === "sand" ? colors.sand : tone === "slate" ? colors.slate : colors.copper;
+  const ink = tone === "slate" ? colors.chalk : colors.ink;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [styles.dockButton, grow ? styles.dockButtonGrow : null, { backgroundColor: background, opacity: disabled ? 0.45 : pressed ? 0.82 : 1 }]}
+    >
+      <Text style={[styles.dockButtonText, { color: ink }]} numberOfLines={1}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function SectorRow({ filled }: { filled: boolean[] }) {
+  return (
+    <View style={styles.sectorRow}>
+      {Array.from({ length: 12 }, (_, sector) => {
+        const on = Boolean(filled[sector] || filled[12 + sector] || filled[24 + sector]);
+        return <View key={sector} style={[styles.sector, on ? styles.cellSolid : styles.cellEmpty]} />;
+      })}
     </View>
   );
 }
 
 function OrbitRing({ filled }: { filled: boolean[] }) {
-  const size = 132;
+  const size = 96;
   return (
-    <View style={{ width: size, height: size, marginTop: 8 }}>
+    <View style={{ width: size, height: size, marginTop: 4 }}>
       {[0, 1, 2].map((band) =>
         Array.from({ length: 12 }, (_, sector) => {
           const angle = (sector / 12) * Math.PI * 2 - Math.PI / 2;
-          const radius = 24 + band * 16;
+          const radius = 16 + band * 12;
           const on = filled[band * 12 + sector];
           return (
             <View
@@ -384,9 +449,9 @@ function OrbitRing({ filled }: { filled: boolean[] }) {
                 position: "absolute",
                 left: size / 2 + Math.cos(angle) * radius - 5,
                 top: size / 2 + Math.sin(angle) * radius - 5,
-                width: 10,
-                height: 10,
-                borderRadius: 5,
+                width: 8,
+                height: 8,
+                borderRadius: 4,
                 backgroundColor: on ? (band === 1 ? colors.copper : colors.sand) : colors.line,
               }}
             />
@@ -419,40 +484,50 @@ const styles = StyleSheet.create({
   fallback: { flex: 1, justifyContent: "center", padding: space.lg, gap: 12 },
   fallbackTitle: { color: colors.chalk, fontSize: 28, fontWeight: "800" },
   fallbackBody: { color: colors.sand, fontSize: 16, lineHeight: 23 },
-  overlay: { ...StyleSheet.absoluteFill, justifyContent: "space-between" },
-  top: { padding: space.md, gap: 8 },
+  overlay: { ...StyleSheet.absoluteFill, flexDirection: "column" },
+  top: { flexShrink: 1, paddingHorizontal: space.md, gap: 8 },
+  topRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  spacer: { flex: 1 },
   back: {
     alignSelf: "flex-start",
     backgroundColor: "rgba(18,20,16,0.78)",
     borderRadius: 12,
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 8,
   },
   backText: { color: colors.sand, fontWeight: "800", fontSize: 16 },
-  badge: { alignSelf: "flex-start", backgroundColor: "rgba(18,20,16,0.78)", borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8 },
-  badgeText: { color: colors.chalk, fontWeight: "700" },
+  badge: { alignSelf: "stretch", backgroundColor: "rgba(18,20,16,0.78)", borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, gap: 6 },
+  badgeText: { color: colors.chalk, fontWeight: "700", fontSize: 14 },
+  tipText: { color: colors.sand, fontSize: 14, lineHeight: 19 },
+  tips: { gap: 6 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 12, marginTop: 8 },
-  coverage: { marginTop: 8, gap: 2 },
+  sectorRow: { flexDirection: "row", gap: 3, marginTop: 2 },
+  sector: { flex: 1, height: 8, borderRadius: 2 },
+  coverage: { marginTop: 4, gap: 2 },
   coverageRow: { flexDirection: "row", gap: 2 },
-  cell: { width: 14, height: 10, borderRadius: 2 },
+  cell: { width: 10, height: 8, borderRadius: 2 },
   cellSolid: { backgroundColor: colors.copper },
   cellThin: { backgroundColor: colors.sand },
   cellEmpty: { backgroundColor: colors.line },
-  bottom: { padding: space.md, gap: 10 },
-  coaching: {
-    color: colors.chalk,
-    backgroundColor: "rgba(18,20,16,0.78)",
+  dock: { flexShrink: 0, paddingHorizontal: space.md, gap: 8, backgroundColor: "rgba(18,20,16,0.55)" },
+  dockExtra: { maxHeight: 140, flexGrow: 0 },
+  dockExtraBody: { gap: 8 },
+  controls: { gap: 8 },
+  controlRow: { flexDirection: "row", gap: 8 },
+  dockButton: {
+    minHeight: 48,
     borderRadius: 14,
-    padding: 12,
-    fontSize: 16,
-    fontWeight: "700",
-    lineHeight: 22,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
   },
+  dockButtonGrow: { flex: 1 },
+  dockButtonText: { fontSize: 16, fontWeight: "800" },
   input: {
     backgroundColor: colors.bgRaised,
     color: colors.chalk,
     borderRadius: 12,
-    minHeight: 52,
+    minHeight: 48,
     paddingHorizontal: 14,
     fontSize: 17,
     borderWidth: 1,

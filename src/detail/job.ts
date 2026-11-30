@@ -19,6 +19,12 @@ export function readUploadLine(): string {
   return liveLine;
 }
 
+export function clearUploadLine(): void {
+  if (!liveLine) return;
+  liveLine = "";
+  liveListeners.forEach((listener) => listener());
+}
+
 export type DetailReport = {
   options: string;
   seconds: number;
