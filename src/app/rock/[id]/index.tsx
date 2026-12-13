@@ -4,7 +4,7 @@ import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-nati
 import { BigButton } from "../../../components/ui";
 import { noteScreen } from "../../../device/diagnostics";
 import { formatPlace, formatWhen, hasSavedLocation, openMaps } from "../../../device/maps";
-import { readDetailJob, retryDetailUpload, runDetailJob, type DetailJobFile } from "../../../detail/job";
+import { readDetailJob, retryDetailUpload, runDetailJob, startProcessing, type DetailJobFile } from "../../../detail/job";
 import { formatUploadStatus } from "../../../detail/policy";
 import { useLibrary } from "../../../state/useLibrary";
 import { colors, space } from "../../../theme/theme";
@@ -34,7 +34,7 @@ export default function RockScreen() {
       void readDetailJob(meshUrl).then((job) => {
         if (!alive) return;
         setDetailJob(job);
-        if (job && job.status !== "complete") runDetailJob(meshUrl);
+        if (job && job.status !== "complete" && !(job.phase === "queued" && !job.jobId)) runDetailJob(meshUrl);
       });
     };
     tick();
@@ -71,9 +71,21 @@ export default function RockScreen() {
         </Text>
       ) : null}
       <Text style={styles.bodyText}>
-        High detail upload: {formatUploadStatus(detailJob)}
+        {detailJob?.stage ? `${detailJob.stage}. ` : ""}
+        High detail: {formatUploadStatus(detailJob)}
         {detailJob?.message ? ` ${detailJob.message}` : ""}
       </Text>
+      {detailJob && detailJob.status !== "complete" && detailJob.status !== "failed" ? (
+        <View style={styles.track}>
+          <View style={[styles.bar, { width: `${Math.max(4, Math.min(100, detailJob.progress || (detailJob.phase === "queued" ? 2 : 8)))}%` }]} />
+        </View>
+      ) : null}
+      {scan.meshUrl && detailJob && !detailJob.jobId && detailJob.phase === "queued" ? (
+        <>
+          <BigButton label="Process on PC · Quick" tone="slate" onPress={() => { void startProcessing(scan.meshUrl!, "quick"); }} />
+          <BigButton label="Process on PC · High" onPress={() => { void startProcessing(scan.meshUrl!, "high"); }} />
+        </>
+      ) : null}
       {detailJob?.gateway ? <Text style={styles.meta}>Gateway: {detailJob.gateway}</Text> : null}
       {detailJob?.report ? (
         <Text style={styles.meta}>
@@ -153,6 +165,8 @@ const styles = StyleSheet.create({
   title: { color: colors.chalk, fontSize: 32, fontWeight: "800" },
   bodyText: { color: colors.sand, fontSize: 16, lineHeight: 22 },
   meta: { color: colors.muted, fontSize: 14 },
+  track: { height: 8, borderRadius: 4, backgroundColor: colors.line, overflow: "hidden" },
+  bar: { height: 8, backgroundColor: colors.copper },
   section: { color: colors.chalk, fontSize: 18, fontWeight: "800", marginTop: 8 },
   card: {
     backgroundColor: colors.bgRaised,

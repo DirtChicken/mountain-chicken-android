@@ -3,7 +3,7 @@ import { noteKeyframeCaptured } from "../device/textureReport";
 import { dist, dot, length, normalize, sub } from "../domain/vec";
 import type { Vector3 } from "../domain/types";
 import { coverageAdvice, coverageGrid, type CoverageCell } from "../mesh/coverage";
-import { centroid, orbitAdvice, orbitCoverage } from "../mesh/orbitCoverage";
+import { centroid, coveragePercent, orbitAdvice, orbitCoverage } from "../mesh/orbitCoverage";
 import { FUSION_VOXEL, fuseSample } from "../mesh/fusion";
 import type { ScanPhoto } from "../mesh/photo";
 import { pointsFromMap } from "../mesh/samples";
@@ -26,6 +26,10 @@ export type CaptureSnapshot = {
   coverage: CoverageCell[][];
   orbit: boolean[];
   warning: string;
+  coveragePercent: number;
+  coverageHint: string;
+  domeCenter: Vector3 | null;
+  shutter: number;
 };
 
 const map = new Map<string, Accum>();
@@ -44,6 +48,7 @@ let voxel = FUSION_VOXEL;
 let lastCamera: Vector3 | null = null;
 let warning = "";
 let warningUntil = 0;
+let shutter = 0;
 let snapshot: CaptureSnapshot = emptySnapshot();
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -70,6 +75,7 @@ export function resetCapture(): void {
   lastCamera = null;
   warning = "";
   warningUntil = 0;
+  shutter = 0;
   resetDepthReport();
   publish();
 }
@@ -216,7 +222,11 @@ export function addScanPhoto(photo: ScanPhoto): void {
   if (detail) {
     lastKeptPlace = place;
     lastKeptForward = forward;
-    spoolDetailPhoto(photo, photos.length);
+    shutter += 1;
+    const kept = photos.length;
+    spoolDetailPhoto(photo, kept).then(() => {
+      if (photos.length - kept >= 8) photo.jpegBase64 = "";
+    });
   }
   noteKeyframeCaptured(Math.round((photo.jpegBase64.length * 3) / 4));
   if (!detail && photos.length > 24) dropMostRedundant();
@@ -226,10 +236,10 @@ function onPhone(): boolean {
   return typeof navigator !== "undefined" && navigator.product === "ReactNative";
 }
 
-function spoolDetailPhoto(photo: ScanPhoto, index: number): void {
-  if (!onPhone()) return;
+function spoolDetailPhoto(photo: ScanPhoto, index: number): Promise<void> {
+  if (!onPhone()) return Promise.resolve();
   const jpeg = photo.jpegBase64;
-  void (async () => {
+  return (async () => {
     try {
       const { Directory, File, Paths } = await import("expo-file-system");
       const { fromBase64 } = await import("../codec/base64");
@@ -341,7 +351,12 @@ function publish(): void {
   const face = tracking === "locked" ? coverageAdvice(coverage, distance) : trackingMessage;
   const cameras = localCameras();
   const cloud = groups.depth.length >= 12 ? groups.depth : points;
-  const orbit = orbitCoverage(cameras, centroid(cloud.length ? cloud : cameras));
+  const localCenter = centroid(cloud.length ? cloud : cameras);
+  const orbit = orbitCoverage(cameras, localCenter);
+  if (detail && localCenter && lastCamera && length(sub(lastCamera, localCenter)) < 0.4 && Date.now() >= warningUntil) {
+    warning = "Too close. Step back so more of the rock stays in frame.";
+    warningUntil = Date.now() + 2500;
+  }
   const blur = Date.now() < warningUntil ? `${warning} ` : "";
   coaching = paused
     ? "Paused. This is still the same scan. Resume to keep fusing, or finish when you mean to stop."
@@ -365,6 +380,12 @@ function publish(): void {
     coverage,
     orbit: orbit.filled,
     warning: Date.now() < warningUntil ? warning : "",
+    coveragePercent: coveragePercent(orbit.filled),
+    coverageHint: detail ? orbitAdvice(orbit, photos.length) : face,
+    domeCenter: localCenter && origin
+      ? { x: localCenter.x + origin.x, y: localCenter.y + origin.y, z: localCenter.z + origin.z }
+      : localCenter,
+    shutter,
   };
   listeners.forEach((listener) => listener());
 }
@@ -385,8 +406,12 @@ function emptySnapshot(): CaptureSnapshot {
     photoCount: 0,
     detail: false,
     coverage: Array.from({ length: 8 }, () => new Array<CoverageCell>(8).fill(0)),
-    orbit: new Array<boolean>(36).fill(false),
+    orbit: new Array<boolean>(48).fill(false),
     warning: "",
+    coveragePercent: 0,
+    coverageHint: "",
+    domeCenter: null,
+    shutter: 0,
   };
 }
 

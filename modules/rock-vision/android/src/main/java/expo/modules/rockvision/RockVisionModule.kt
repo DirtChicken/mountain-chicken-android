@@ -47,9 +47,9 @@ class RockVisionModule : Module() {
               continuation.resume(mapOf("success" to false, "error" to "Could not copy the camera image"))
               return@request
             }
-            val scaled = limit(bitmap, 1280)
+            val scaled = limit(bitmap, 3200)
             val stream = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 74, stream)
+            scaled.compress(Bitmap.CompressFormat.JPEG, 90, stream)
             continuation.resume(
               mapOf(
                 "success" to true,

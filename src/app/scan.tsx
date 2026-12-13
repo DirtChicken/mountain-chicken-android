@@ -24,7 +24,7 @@ import { readDepthReport, subscribeDepthReport } from "../device/depthReport";
 import { depthSourceLabel, noteMeshBuild } from "../device/meshBuild";
 import { medianSpacing } from "../mesh/faceGrid";
 import { spillFusionCheckpoint } from "../storage/fusionCheckpoint";
-import { clearUploadLine, runDetailJob, saveDetailPhotos } from "../detail/job";
+import { clearUploadLine, saveDetailPhotos } from "../detail/job";
 import { detailSaveChoice, MIN_DETAIL_PHOTOS, RECOMMENDED_DETAIL_PHOTOS } from "../detail/policy";
 import type { CoverageCell } from "../mesh/coverage";
 import { colors, space } from "../theme/theme";
@@ -38,6 +38,8 @@ export default function ScanScreen() {
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const [tipsOpen, setTipsOpen] = useState(false);
+  const [flash, setFlash] = useState(false);
+  const seenShutter = useRef(0);
   const [capture, setCapture] = useState<CaptureSnapshot>(getCaptureSnapshot);
   const refineScan = useLibrary((state) => state.scans.find((item) => item.id === refineParam));
   const [customName, setCustomName] = useState<string | null>(null);
@@ -56,7 +58,15 @@ export default function ScanScreen() {
     clearUploadLine();
     resetCapture();
     clearPlacedMesh();
-    const timer = setInterval(() => setCapture(getCaptureSnapshot()), 300);
+    const timer = setInterval(() => {
+      const snap = getCaptureSnapshot();
+      setCapture(snap);
+      if (snap.shutter && snap.shutter !== seenShutter.current) {
+        seenShutter.current = snap.shutter;
+        setFlash(true);
+        setTimeout(() => setFlash(false), 110);
+      }
+    }, 300);
     const scans = useLibrary.getState().scans;
     void Promise.all(scans.map(async (item) => {
       if (!item.meshUrl) return null;
@@ -193,7 +203,6 @@ export default function ScanScreen() {
           setSaving(false);
           setSavePhase(null);
           router.replace(`/rock/${id}`);
-          runDetailJob(meshUrl);
         } else {
           setSaving(false);
           setSavePhase(null);
@@ -242,7 +251,7 @@ export default function ScanScreen() {
   };
 
   const statusLine = ar
-    ? `${capture.photoCount} photos · ${capture.paused ? "paused" : capture.tracking} · ${depth.samplesPerSec}/s · ${depth.mode === "unknown" ? "depth" : depth.mode}`
+    ? `${capture.photoCount} photos · ${capture.detail ? `${capture.coveragePercent}% covered · ` : ""}${capture.paused ? "paused" : capture.tracking} · ${depth.samplesPerSec}/s`
     : "AR camera is not in this install";
   const bottomInset = insets.bottom > 0 ? insets.bottom : Platform.OS === "android" ? 48 : 16;
   const finishLabel = saving
@@ -261,6 +270,7 @@ export default function ScanScreen() {
           </Text>
         </View>
       )}
+      {flash ? <View pointerEvents="none" style={styles.flash} /> : null}
       <View style={styles.overlay} pointerEvents="box-none">
         <View style={[styles.top, { paddingTop: insets.top + 8 }]} pointerEvents="box-none">
           <View style={styles.topRow}>
@@ -272,6 +282,7 @@ export default function ScanScreen() {
           {ar ? (
             <View style={styles.badge}>
               <Text style={styles.badgeText} numberOfLines={2}>{statusLine}</Text>
+              {capture.detail ? <Text style={styles.tipText} numberOfLines={2}>{capture.warning || capture.coverageHint}</Text> : null}
               {capture.detail ? <SectorRow filled={capture.orbit} /> : null}
               {refineParam ? <Text style={styles.tipText}>Refining {name}. New passes stay in this scan.</Text> : null}
               {tipsOpen ? (
@@ -484,6 +495,7 @@ const styles = StyleSheet.create({
   fallback: { flex: 1, justifyContent: "center", padding: space.lg, gap: 12 },
   fallbackTitle: { color: colors.chalk, fontSize: 28, fontWeight: "800" },
   fallbackBody: { color: colors.sand, fontSize: 16, lineHeight: 23 },
+  flash: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(246,241,231,0.28)" },
   overlay: { ...StyleSheet.absoluteFill, flexDirection: "column" },
   top: { flexShrink: 1, paddingHorizontal: space.md, gap: 8 },
   topRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },

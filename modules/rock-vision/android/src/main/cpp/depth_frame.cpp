@@ -356,7 +356,7 @@ bool jpegFromFrame(JNIEnv* env, const Api& symbols, ArSession* session, ArFrame*
   int32_t height = 0;
   symbols.width(session, image, &width);
   symbols.height(session, image, &height);
-  const int step = std::max(1, std::max(width, height) / 960);
+  const int step = std::max(1, std::max(width, height) / 3600);
   const int outW = std::max(1, width / step);
   const int outH = std::max(1, height / step);
   std::vector<int32_t> pixels(static_cast<size_t>(outW * outH));
@@ -412,7 +412,7 @@ bool jpegFromFrame(JNIEnv* env, const Api& symbols, ArSession* session, ArFrame*
     colors, outW, outH, config);
   jobject stream = env->NewObject(streamClass, env->GetMethodID(streamClass, "<init>", "()V"));
   jobject format = env->GetStaticObjectField(formatClass, env->GetStaticFieldID(formatClass, "JPEG", "Landroid/graphics/Bitmap$CompressFormat;"));
-  env->CallBooleanMethod(bitmap, env->GetMethodID(bitmapClass, "compress", "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"), format, 74, stream);
+  env->CallBooleanMethod(bitmap, env->GetMethodID(bitmapClass, "compress", "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"), format, 90, stream);
   jbyteArray bytes = static_cast<jbyteArray>(env->CallObjectMethod(stream, env->GetMethodID(streamClass, "toByteArray", "()[B")));
   if (!bytes) return false;
   const jsize length = env->GetArrayLength(bytes);

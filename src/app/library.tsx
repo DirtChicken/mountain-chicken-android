@@ -1,13 +1,15 @@
 import { router } from "expo-router";
 import { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import { formatPlace } from "../device/maps";
+import { Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
+import { formatPlace, formatWhen } from "../device/maps";
 import { useLibrary } from "../state/useLibrary";
 import { colors, space } from "../theme/theme";
 
 export default function LibraryScreen() {
   const scans = useLibrary((state) => state.scans);
   const routes = useLibrary((state) => state.routes);
+  const removeScan = useLibrary((state) => state.removeScan);
+  const [sort, setSort] = useState<"new" | "name">("new");
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
 
@@ -31,6 +33,22 @@ export default function LibraryScreen() {
         style={styles.search}
         autoCorrect={false}
       />
+      <Text style={styles.section}>Scans</Text>
+      {[...scans].sort((a, b) => sort === "name" ? a.name.localeCompare(b.name) : b.createdAt.localeCompare(a.createdAt)).map((scan) => (
+        <Pressable key={scan.id} style={styles.card} onPress={() => router.push(`/rock/${scan.id}`)}>
+          <View style={styles.row}>
+            <Text style={styles.name}>{scan.name}</Text>
+            <Text style={styles.grade}>{scan.scanQuality ?? "saved"}</Text>
+          </View>
+          <Text style={styles.meta}>{formatWhen(scan.createdAt)}</Text>
+          <View style={styles.row}>
+            <Pressable onPress={() => { void Share.share({ message: scan.name, url: scan.meshUrl }); }}><Text style={styles.link}>Share model</Text></Pressable>
+            <Pressable onPress={() => { setSort((value) => value === "new" ? "name" : "new"); }}><Text style={styles.link}>{sort === "new" ? "Sort by name" : "Sort by date"}</Text></Pressable>
+            <Pressable onPress={() => { void removeScan(scan.id); }}><Text style={styles.delete}>Delete</Text></Pressable>
+          </View>
+        </Pressable>
+      ))}
+      <Text style={styles.section}>Routes</Text>
       {rows.length === 0 ? (
         <Text style={styles.empty}>
           {routes.length === 0
@@ -87,4 +105,7 @@ const styles = StyleSheet.create({
   grade: { color: colors.ink, backgroundColor: colors.amber, fontWeight: "800", overflow: "hidden", borderRadius: 8, paddingHorizontal: 8, paddingVertical: 4 },
   meta: { color: colors.muted, fontSize: 14 },
   notes: { color: colors.sand, fontSize: 15, lineHeight: 21 },
+  section: { color: colors.chalk, fontSize: 18, fontWeight: "800", marginTop: 8 },
+  link: { color: colors.sand, fontWeight: "800" },
+  delete: { color: colors.danger, fontWeight: "800" },
 });

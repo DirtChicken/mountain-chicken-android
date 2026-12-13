@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Dimensions, StyleSheet } from "react-native";
 import {
   ViroARScene,
@@ -13,6 +13,7 @@ import {
 import { bestHit, hitPosition, sampleKind } from "./hits";
 import { scanStage } from "./scanStage";
 import { addScanPhoto, DETAIL_PHOTO_CAP, DETAIL_SHOT_GAP_MS, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteCaptureWarning, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
+import { domeMarkers, type DomeMarker } from "../mesh/orbitCoverage";
 import { captureArColor, describeNative } from "rock-vision";
 import { captureDisplayColor } from "../vision/frames";
 import { pullMeasuredDepth } from "../vision/depth";
@@ -20,6 +21,8 @@ import { pullMeasuredDepth } from "../vision/depth";
 ViroMaterials.createMaterials({
   mcSnap: { lightingModel: "Lambert", diffuseColor: "#C4A574", cullMode: "None" },
   mcSnapHold: { lightingModel: "Constant", diffuseColor: "#F6F1E7" },
+  mcDomeOn: { lightingModel: "Constant", diffuseColor: "#E4C99A" },
+  mcDomeOff: { lightingModel: "Constant", diffuseColor: "#3C473E" },
 });
 
 type SceneProps = {
@@ -49,6 +52,7 @@ type SceneProps = {
 function ScanScene(props?: SceneProps) {
   const sceneRef = useRef<ViroARScene>(null);
   const navigator = props?.arSceneNavigator;
+  const [dome, setDome] = useState<DomeMarker[]>([]);
 
   useEffect(() => {
     let alive = true;
@@ -77,6 +81,14 @@ function ScanScene(props?: SceneProps) {
     const depthTimer = setInterval(() => {
       void pullDepth();
     }, 125);
+    const domeTimer = setInterval(() => {
+      const snap = getCaptureSnapshot();
+      if (!snap.detail || !snap.domeCenter) {
+        setDome([]);
+        return;
+      }
+      setDome(domeMarkers(snap.domeCenter, snap.orbit, 1.15));
+    }, 500);
 
     return () => {
       alive = false;
@@ -84,6 +96,7 @@ function ScanScene(props?: SceneProps) {
       clearInterval(gridTimer);
       clearInterval(photoTimer);
       clearInterval(depthTimer);
+      clearInterval(domeTimer);
     };
   }, [navigator]);
 
@@ -111,6 +124,14 @@ function ScanScene(props?: SceneProps) {
       ) : null}
       {scanStage.holds.map((hold) => (
         <ViroSphere key={hold.id} position={hold.position} radius={0.045} materials={["mcSnapHold"]} />
+      ))}
+      {dome.map((marker) => (
+        <ViroSphere
+          key={marker.id}
+          position={[marker.x, marker.y, marker.z]}
+          radius={marker.filled ? 0.045 : 0.03}
+          materials={[marker.filled ? "mcDomeOn" : "mcDomeOff"]}
+        />
       ))}
     </ViroARScene>
   );

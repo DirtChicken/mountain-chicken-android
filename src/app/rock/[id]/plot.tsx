@@ -54,6 +54,8 @@ export default function PlotScreen() {
   const [hitMesh, setHitMesh] = useState<SurfaceMesh | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pointType, setPointType] = useState<RoutePoint["type"]>("hold");
+  const [measuring, setMeasuring] = useState(false);
+  const [measure, setMeasure] = useState<Vector3[]>([]);
   const [draft, setDraft] = useState<RoutePoint[]>([]);
   const [name, setName] = useState("New line");
   const [grade, setGrade] = useState("V4");
@@ -113,6 +115,10 @@ export default function PlotScreen() {
   }, [scan?.meshUrl]);
 
   const pick = (position: Vector3) => {
+    if (measuring) {
+      setMeasure((current) => (current.length >= 2 ? [position] : [...current, position]));
+      return;
+    }
     setDraft((current) => [...current, makePoint(position, pointType, current.length)]);
   };
 
@@ -167,7 +173,7 @@ export default function PlotScreen() {
           <DrawView
             mesh={mesh}
             routes={siblings}
-            draft={draft}
+            draft={measuring ? measure.map((position, index) => makePoint(position, "hold", index)) : draft}
             onPick={pick}
             objUri={scan.meshUrl}
             glbUri={useFallback ? fallbackGlbUri : glbUri}
@@ -202,6 +208,8 @@ export default function PlotScreen() {
             {scan.depthSource} · {scan.depthPointCount ?? 0} depth samples · {(scan.sampleSpacingMeters ?? 0).toFixed(2)} m apart
           </Text>
         ) : null}
+        <Chip label={measuring ? "Measuring" : "Measure"} selected={measuring} onPress={() => { setMeasuring((on) => !on); setMeasure([]); }} />
+        {measure.length === 2 ? <Text style={styles.length}>{formatDistance(measure[0], measure[1])}</Text> : null}
         <ChipRow>
           {POINT_TYPES.map((type) => (
             <Chip key={type} label={type} selected={pointType === type} onPress={() => setPointType(type)} />
@@ -237,6 +245,12 @@ export default function PlotScreen() {
       </ScrollView>
     </View>
   );
+}
+
+function formatDistance(a: Vector3, b: Vector3): string {
+  const meters = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const feet = meters * 3.28084;
+  return `${meters.toFixed(2)} m · ${feet.toFixed(2)} ft. Uses this model's metres. If it was not lined up with the scan, treat the number as approximate.`;
 }
 
 function one(value: string | string[] | undefined): string {

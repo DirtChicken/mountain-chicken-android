@@ -1,37 +1,73 @@
 import type { Vector3 } from "../domain/types";
 
 export const ORBIT_SECTORS = 12;
-export const ORBIT_BANDS = 3;
+/** Low, mid, high, and over the top. */
+export const ORBIT_BANDS = 4;
 
 export type OrbitCoverage = {
-  /** Band-major: low, mid, high. Twelve sectors in each band, starting at +Z and turning toward +X. */
+  /** Band-major. Twelve sectors in each band, starting at +Z and turning toward +X. */
   filled: boolean[];
   sectors: number;
   bands: number;
 };
 
+export type DomeMarker = {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  filled: boolean;
+};
+
+const BAND_ELEVATION = [0.12, 0.45, 0.9, 1.28];
+
 export function orbitCoverage(cameras: Vector3[], center: Vector3 | null): OrbitCoverage {
   const filled = new Array<boolean>(ORBIT_SECTORS * ORBIT_BANDS).fill(false);
   if (!center || cameras.length === 0) return { filled, sectors: ORBIT_SECTORS, bands: ORBIT_BANDS };
-  let minY = Infinity;
-  let maxY = -Infinity;
   for (const camera of cameras) {
-    minY = Math.min(minY, camera.y);
-    maxY = Math.max(maxY, camera.y);
-  }
-  const span = Math.max(0.45, maxY - minY);
-  for (const camera of cameras) {
-    const dx = camera.x - center.x;
-    const dz = camera.z - center.z;
-    if (dx * dx + dz * dz < 1e-6) continue;
-    let angle = Math.atan2(dx, dz);
-    if (angle < 0) angle += Math.PI * 2;
-    const sector = Math.min(ORBIT_SECTORS - 1, Math.floor((angle / (Math.PI * 2)) * ORBIT_SECTORS));
-    const height = (camera.y - minY) / span;
-    const band = height < 0.34 ? 0 : height < 0.67 ? 1 : 2;
-    filled[band * ORBIT_SECTORS + sector] = true;
+    const cell = viewCell(camera, center);
+    if (!cell) continue;
+    filled[cell.band * ORBIT_SECTORS + cell.sector] = true;
   }
   return { filled, sectors: ORBIT_SECTORS, bands: ORBIT_BANDS };
+}
+
+export function coveragePercent(filled: boolean[]): number {
+  if (!filled.length) return 0;
+  return Math.round((filled.filter(Boolean).length / filled.length) * 100);
+}
+
+export function domeMarkers(center: Vector3, filled: boolean[], radius = 1.2): DomeMarker[] {
+  const markers: DomeMarker[] = [];
+  for (let band = 0; band < ORBIT_BANDS; band++) {
+    for (let sector = 0; sector < ORBIT_SECTORS; sector++) {
+      const azimuth = ((sector + 0.5) / ORBIT_SECTORS) * Math.PI * 2;
+      const elevation = BAND_ELEVATION[band] ?? 0.4;
+      const horizontal = Math.cos(elevation) * radius;
+      markers.push({
+        id: `${band}-${sector}`,
+        x: center.x + Math.sin(azimuth) * horizontal,
+        y: center.y + Math.sin(elevation) * radius,
+        z: center.z + Math.cos(azimuth) * horizontal,
+        filled: Boolean(filled[band * ORBIT_SECTORS + sector]),
+      });
+    }
+  }
+  return markers;
+}
+
+function viewCell(camera: Vector3, center: Vector3): { sector: number; band: number } | null {
+  const dx = camera.x - center.x;
+  const dy = camera.y - center.y;
+  const dz = camera.z - center.z;
+  const horizontal = Math.hypot(dx, dz);
+  if (horizontal < 1e-4 && Math.abs(dy) < 1e-4) return null;
+  let angle = Math.atan2(dx, dz);
+  if (angle < 0) angle += Math.PI * 2;
+  const sector = Math.min(ORBIT_SECTORS - 1, Math.floor((angle / (Math.PI * 2)) * ORBIT_SECTORS));
+  const elevation = Math.atan2(dy, Math.max(horizontal, 1e-4));
+  const band = elevation < 0.22 ? 0 : elevation < 0.62 ? 1 : elevation < 1.05 ? 2 : 3;
+  return { sector, band };
 }
 
 export function centroid(points: Vector3[]): Vector3 | null {
@@ -57,8 +93,10 @@ export function orbitAdvice(coverage: OrbitCoverage, photos: number): string {
   if (open > 0) {
     return `${open} sides are still open. Keep circling. A low pass and a high pass fill the other rings, and a second lap stays in this scan.`;
   }
-  if (low < 8) return "The sides are in. Drop lower and walk the circle again so the bottom of the rock is photographed.";
-  if (high < 8) return "Raise the phone and walk the circle again. The top ring is still thin.";
+  const overhead = bandCount(coverage, 3);
+  if (low < 8) return "Drop lower and walk the open side. The bottom ring is still thin.";
+  if (high < 8) return "Raise the phone and walk the circle again. The high ring is still thin.";
+  if (overhead < 6) return "Step around above the rock so the top of the dome fills in.";
   if (photos < 80) {
     return `${photos} photos so far. 80 or more holds the texture, up to 300. Another slow lap still counts.`;
   }

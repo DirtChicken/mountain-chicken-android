@@ -76,6 +76,10 @@ const camera = {
   pinchStartDistance: 2.5,
   pinchGoal: null as number | null,
   tapTimer: null as ReturnType<typeof setTimeout> | null,
+  yawVelocity: 0,
+  pitchVelocity: 0,
+  inertia: null as ReturnType<typeof setInterval> | null,
+  lit: false,
 };
 
 let bumpView = () => {};
@@ -127,6 +131,8 @@ const pan = PanResponder.create({
     const dx = event.nativeEvent.locationX - camera.lastX;
     const dy = event.nativeEvent.locationY - camera.lastY;
     if (Math.abs(dx) + Math.abs(dy) > 2) camera.moved = true;
+    camera.yawVelocity = -dx * 0.01;
+    camera.pitchVelocity = dy * 0.008;
     camera.yaw -= dx * 0.01;
     camera.pitch = clampPitch(camera.pitch + dy * 0.008);
     camera.lastX = event.nativeEvent.locationX;
@@ -135,6 +141,7 @@ const pan = PanResponder.create({
   },
   onPanResponderRelease: (event) => {
     if (camera.gesture === "pinch" && camera.pinchGoal != null) camera.distance = camera.pinchGoal;
+    if (camera.gesture === "none" && camera.moved) startInertia();
     const plot = !camera.moved && camera.pointers < 2;
     camera.gesture = "none";
     camera.pinchGoal = null;
@@ -169,6 +176,22 @@ const pan = PanResponder.create({
     bumpView();
   },
 });
+
+function startInertia(): void {
+  if (camera.inertia) clearInterval(camera.inertia);
+  camera.inertia = setInterval(() => {
+    camera.yawVelocity *= 0.9;
+    camera.pitchVelocity *= 0.9;
+    if (Math.abs(camera.yawVelocity) + Math.abs(camera.pitchVelocity) < 0.0004) {
+      if (camera.inertia) clearInterval(camera.inertia);
+      camera.inertia = null;
+      return;
+    }
+    camera.yaw += camera.yawVelocity;
+    camera.pitch = clampPitch(camera.pitch + camera.pitchVelocity);
+    bumpView();
+  }, 16);
+}
 
 function touchSpan(touches: readonly { pageX: number; pageY: number }[]): number {
   return Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY);
@@ -205,8 +228,13 @@ function RockScene() {
   const textured = Boolean(camera.glbUri || (camera.textureUri && camera.objUri));
   return (
     <ViroScene>
-      {textured ? (
+      {textured && !camera.lit ? (
         <ViroAmbientLight color="#ffffff" intensity={560} />
+      ) : textured ? (
+        <>
+          <ViroAmbientLight color="#ffffff" intensity={280} />
+          <ViroDirectionalLight color="#fff4e0" direction={[0.2, -1, -0.2]} intensity={700} />
+        </>
       ) : (
         <>
           <ViroAmbientLight color="#ffffff" intensity={700} />
@@ -333,6 +361,15 @@ export function ViroMeshView({ mesh, routes = [], draft = [], onPick, hint, objU
       >
         <Text style={styles.recenterText}>Recenter</Text>
       </Pressable>
+      <Pressable
+        style={styles.light}
+        onPress={() => {
+          camera.lit = !camera.lit;
+          bumpView();
+        }}
+      >
+        <Text style={styles.recenterText}>{camera.lit ? "Lit" : "Unlit"}</Text>
+      </Pressable>
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
@@ -352,6 +389,15 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   recenterText: { color: colors.chalk, fontWeight: "800", fontSize: 14 },
+  light: {
+    position: "absolute",
+    top: 12,
+    right: 108,
+    backgroundColor: "rgba(18,20,16,0.78)",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
   hint: {
     position: "absolute",
     left: 12,

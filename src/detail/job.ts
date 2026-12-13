@@ -1,4 +1,5 @@
 import { fromBase64 } from "../codec/base64";
+import { notifyReady } from "../device/readyNotice";
 import type { ScanPhoto } from "../mesh/photo";
 import { formatUploadStatus, MIN_DETAIL_PHOTOS, type UploadPhase } from "./policy";
 import { probeGateway, normalizeGatewayUrl } from "./reach";
@@ -46,6 +47,8 @@ export type DetailJobFile = {
   uploaded?: number;
   total?: number;
   taskId?: string | null;
+  stage?: string;
+  preset?: "quick" | "high";
   gateway?: string;
   /** Set by Retry upload so a failed NodeODM task is handed off again. */
   restart?: boolean;
@@ -57,6 +60,7 @@ type RemoteJob = {
   progress: number;
   message: string;
   taskId?: string | null;
+  stage?: string;
   report?: {
     options?: { name: string; value: string }[];
     seconds?: number;
@@ -82,7 +86,13 @@ export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Pr
     names.push(name);
     const file = new File(dir, name);
     if (!file.exists) file.create();
-    await file.write(fromBase64(kept[index].jpegBase64));
+    if (kept[index].jpegBase64) {
+      await file.write(fromBase64(kept[index].jpegBase64));
+    } else {
+      const { Paths } = await import("expo-file-system");
+      const cached = new File(new Directory(Paths.cache, "detail-capture"), name);
+      if (cached.exists) await file.write(await cached.bytes());
+    }
   }
   const poses = kept.map((photo, index) => ({
     name: names[index],
@@ -198,7 +208,8 @@ async function work(meshUrl: string): Promise<void> {
     const restartFailed = remote.status === "failed" && job.restart;
     const shouldStart = !remote.status || remote.status === "collecting" || restartFailed;
     if (shouldStart) {
-      const started = await request(`${base}/v1/jobs/${jobId}/start`, { method: "POST", headers }) as RemoteJob;
+      const preset = job.preset === "quick" ? "quick" : "high";
+      const started = await request(`${base}/v1/jobs/${jobId}/start?preset=${preset}`, { method: "POST", headers }) as RemoteJob;
       await publish(meshUrl, {
         jobId,
         taskId: started?.taskId ?? null,
@@ -223,9 +234,11 @@ async function work(meshUrl: string): Promise<void> {
       message = body.message || message;
       taskId = body.taskId ?? taskId;
       report = slimReport(body.report) ?? report;
+      const stage = body.stage || (status === "running" ? "Aligning photos" : undefined);
       await publish(meshUrl, {
         jobId,
         taskId,
+        stage,
         phase: status === "failed" ? "failed" : "processing",
         status,
         progress,
@@ -309,8 +322,14 @@ async function uploadPhoto(base: string, headers: Record<string, string>, jobId:
 export async function resumeQueuedUploads(meshUrls: string[]): Promise<void> {
   for (const meshUrl of meshUrls) {
     const job = await readDetailJob(meshUrl);
-    if (job && job.status !== "complete") runDetailJob(meshUrl);
+    if (job && job.status !== "complete" && !(job.phase === "queued" && !job.jobId)) runDetailJob(meshUrl);
   }
+}
+
+export async function startProcessing(meshUrl: string, preset: "quick" | "high"): Promise<string> {
+  await publish(meshUrl, { preset, phase: "queued", status: "queued", message: preset === "quick" ? "Quick processing will start." : "High processing will start." });
+  runDetailJob(meshUrl);
+  return "Upload started.";
 }
 
 export async function retryDetailUpload(meshUrl: string): Promise<string> {
@@ -371,6 +390,8 @@ async function publish(meshUrl: string, patch: Partial<DetailJobFile>): Promise<
     ...patch,
   };
   await writeJob(meshUrl, next);
+  if (next.phase === "done" && current?.phase !== "done") notifyReady("High detail model ready", next.message);
+  if (next.phase === "failed" && current?.phase !== "failed") notifyReady("High detail failed", next.message);
   return next;
 }
 

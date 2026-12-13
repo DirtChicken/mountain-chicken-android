@@ -428,7 +428,7 @@ object DepthSampler {
     }
     val bitmap = Bitmap.createBitmap(pixels, outWidth, outHeight, Bitmap.Config.ARGB_8888)
     val stream = ByteArrayOutputStream()
-    bitmap.compress(Bitmap.CompressFormat.JPEG, 74, stream)
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, stream)
     val jpeg = stream.toByteArray()
     val camera = frame.javaClass.getMethod("getCamera").invoke(frame)
     val intrinsics = camera.javaClass.getMethod("getImageIntrinsics").invoke(camera)
