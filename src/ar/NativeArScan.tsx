@@ -12,7 +12,7 @@ import {
 } from "@reactvision/react-viro";
 import { bestHit, hitPosition, sampleKind } from "./hits";
 import { scanStage } from "./scanStage";
-import { addScanPhoto, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteCaptureWarning, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
+import { addScanPhoto, DETAIL_PHOTO_CAP, DETAIL_SHOT_GAP_MS, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteCaptureWarning, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
 import { captureArColor, describeNative } from "rock-vision";
 import { captureDisplayColor } from "../vision/frames";
 import { pullMeasuredDepth } from "../vision/depth";
@@ -63,12 +63,17 @@ function ScanScene(props?: SceneProps) {
       void sampleGrid(sceneRef.current);
     }, 500);
     let lastShot = 0;
+    let photoBusy = false;
     const photoTimer = setInterval(() => {
-      const gap = isDetailMode() ? 700 : 1400;
+      if (photoBusy) return;
+      const gap = isDetailMode() ? DETAIL_SHOT_GAP_MS : 1400;
       if (Date.now() - lastShot < gap) return;
       lastShot = Date.now();
-      void capturePhoto(sceneRef.current, navigator);
-    }, 350);
+      photoBusy = true;
+      void capturePhoto(sceneRef.current, navigator).finally(() => {
+        photoBusy = false;
+      });
+    }, 120);
     const depthTimer = setInterval(() => {
       void pullDepth();
     }, 125);
@@ -117,12 +122,8 @@ async function sharpEnough(jpegBase64: string): Promise<boolean> {
   try {
     const mark = await describeNative(jpegBase64);
     if (!mark.sharpness) return true;
-    if (mark.sharpness < 8) {
-      noteCaptureWarning("Low light or blur. Hold still and keep the rock brighter.");
-      return false;
-    }
-    if (mark.sharpness < 12) {
-      noteCaptureWarning("Blur or motion. Hold still, then cover that side again.");
+    if (mark.sharpness < 6) {
+      noteCaptureWarning("That frame was too blurry or too dark. Keep the rock bright and keep walking.");
       return false;
     }
     return true;
@@ -149,7 +150,7 @@ async function capturePhoto(
   navigator: SceneProps["arSceneNavigator"] | undefined,
 ): Promise<void> {
   if (getCaptureSnapshot().tracking !== "locked") return;
-  if (isDetailMode() && getCaptureSnapshot().photoCount >= 150) return;
+  if (isDetailMode() && getCaptureSnapshot().photoCount >= DETAIL_PHOTO_CAP) return;
   try {
     const [arColor, color, frame] = await Promise.all([
       captureArColor().catch(() => ({ success: false as const })),

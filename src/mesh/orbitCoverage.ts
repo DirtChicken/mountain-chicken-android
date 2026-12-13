@@ -52,7 +52,7 @@ export function orbitAdvice(coverage: OrbitCoverage, photos: number): string {
   const low = bandCount(coverage, 0);
   const high = bandCount(coverage, 2);
   if (photos < 8) {
-    return "Walk a slow circle. Aim for 80 to 150 sharp photos, each overlapping the last by about 70%. Inner dots are the low pass, outer dots the high pass. Another lap stays in this scan.";
+    return "Walk a slow circle. Aim for 80 or more sharp photos, up to 300. Inner dots are the low pass, outer dots the high pass. Another lap stays in this scan.";
   }
   if (open > 0) {
     return `${open} sides are still open. Keep circling. A low pass and a high pass fill the other rings, and a second lap stays in this scan.`;
@@ -60,7 +60,7 @@ export function orbitAdvice(coverage: OrbitCoverage, photos: number): string {
   if (low < 8) return "The sides are in. Drop lower and walk the circle again so the bottom of the rock is photographed.";
   if (high < 8) return "Raise the phone and walk the circle again. The top ring is still thin.";
   if (photos < 80) {
-    return `${photos} photos so far. 80 to 150 with about 70% overlap holds the texture. Another slow lap still counts.`;
+    return `${photos} photos so far. 80 or more holds the texture, up to 300. Another slow lap still counts.`;
   }
   return `${photos} photos, and the ring is covered. One more slow lap still helps. Finish when the rock looks complete.`;
 }

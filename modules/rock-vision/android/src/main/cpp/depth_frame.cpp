@@ -412,7 +412,7 @@ bool jpegFromFrame(JNIEnv* env, const Api& symbols, ArSession* session, ArFrame*
     colors, outW, outH, config);
   jobject stream = env->NewObject(streamClass, env->GetMethodID(streamClass, "<init>", "()V"));
   jobject format = env->GetStaticObjectField(formatClass, env->GetStaticFieldID(formatClass, "JPEG", "Landroid/graphics/Bitmap$CompressFormat;"));
-  env->CallBooleanMethod(bitmap, env->GetMethodID(bitmapClass, "compress", "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"), format, 82, stream);
+  env->CallBooleanMethod(bitmap, env->GetMethodID(bitmapClass, "compress", "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z"), format, 74, stream);
   jbyteArray bytes = static_cast<jbyteArray>(env->CallObjectMethod(stream, env->GetMethodID(streamClass, "toByteArray", "()[B")));
   if (!bytes) return false;
   const jsize length = env->GetArrayLength(bytes);

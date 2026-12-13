@@ -49,7 +49,7 @@ class RockVisionModule : Module() {
             }
             val scaled = limit(bitmap, 1280)
             val stream = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 86, stream)
+            scaled.compress(Bitmap.CompressFormat.JPEG, 74, stream)
             continuation.resume(
               mapOf(
                 "success" to true,

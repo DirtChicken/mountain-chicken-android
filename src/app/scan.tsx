@@ -7,7 +7,7 @@ import { isArAvailable } from "../ar/availability";
 import { practiceBoulder } from "../mesh/practiceBoulder";
 import { reconstructSurface } from "../mesh/reconstruct";
 import { chooseMeshPoints } from "../mesh/samples";
-import { getCaptureSnapshot, getScanOrigin, getScanPhotos, groupedSamples, isDetailMode, resetCapture, setCapturePaused, setDetailMode, type CaptureSnapshot } from "../state/scanCapture";
+import { DETAIL_PHOTO_CAP, getCaptureSnapshot, getScanOrigin, getScanPhotos, groupedSamples, isDetailMode, resetCapture, setCapturePaused, setDetailMode, type CaptureSnapshot } from "../state/scanCapture";
 import { noteScreen } from "../device/diagnostics";
 import { extendMeshScan, saveMeshScan } from "../state/saveMesh";
 import { cameraMatrix } from "../mesh/photo";
@@ -242,7 +242,7 @@ export default function ScanScreen() {
   };
 
   const statusLine = ar
-    ? `${capture.paused ? "paused" : capture.tracking} · ${capture.photoCount} photos · ${depth.samplesPerSec}/s · ${depth.mode === "unknown" ? "depth" : depth.mode}`
+    ? `${capture.photoCount} photos · ${capture.paused ? "paused" : capture.tracking} · ${depth.samplesPerSec}/s · ${depth.mode === "unknown" ? "depth" : depth.mode}`
     : "AR camera is not in this install";
   const bottomInset = insets.bottom > 0 ? insets.bottom : Platform.OS === "android" ? 48 : 16;
   const finishLabel = saving
@@ -319,7 +319,7 @@ export default function ScanScreen() {
           <View style={styles.controls}>
             {ar ? (
               <DockButton
-                label={capture.detail ? `High detail · ${capture.photoCount}/150` : "High detail off"}
+                label={capture.detail ? `High detail · ${capture.photoCount}/${DETAIL_PHOTO_CAP}` : "High detail off"}
                 tone={capture.detail ? "sand" : "slate"}
                 disabled={saving}
                 onPress={() => setDetailMode(!capture.detail)}
@@ -354,7 +354,7 @@ export default function ScanScreen() {
                       if (choice === "warn-upload") {
                         Alert.alert(
                           "Fewer photos than a full walk",
-                          `${count} photos will still upload. About ${RECOMMENDED_DETAIL_PHOTOS} with overlap is better. 150 is a full circle.`,
+                          `${count} photos will still upload. About ${RECOMMENDED_DETAIL_PHOTOS} with overlap is better. The cap is ${DETAIL_PHOTO_CAP}.`,
                           [
                             { text: "Keep scanning", style: "cancel" },
                             { text: "Upload these", onPress: () => { setCapturePaused(true); setShowName(true); } },

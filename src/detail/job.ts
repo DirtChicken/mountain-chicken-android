@@ -73,7 +73,7 @@ export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Pr
   const folder = new File(meshUrl).parentDirectory;
   const dir = new Directory(folder, "detail");
   dir.create({ intermediates: true, idempotent: true });
-  const kept = photos.slice(0, 150);
+  const kept = photos.slice(0, 300);
   const names: string[] = [];
   for (let index = 0; index < kept.length; index++) {
     const name = `photo-${String(index + 1).padStart(4, "0")}.jpg`;

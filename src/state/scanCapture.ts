@@ -1,6 +1,6 @@
 import { noteDepthSample, resetDepthReport } from "../device/depthReport";
 import { noteKeyframeCaptured } from "../device/textureReport";
-import { dist, length, sub } from "../domain/vec";
+import { dist, dot, length, normalize, sub } from "../domain/vec";
 import type { Vector3 } from "../domain/types";
 import { coverageAdvice, coverageGrid, type CoverageCell } from "../mesh/coverage";
 import { centroid, orbitAdvice, orbitCoverage } from "../mesh/orbitCoverage";
@@ -53,6 +53,9 @@ export function resetCapture(): void {
   photos.length = 0;
   lastPhotoAt = 0;
   lastPhotoPlace = null;
+  lastKeptPlace = null;
+  lastKeptForward = null;
+  void clearDetailSpool();
   origin = null;
   tracking = "starting";
   source = "waiting";
@@ -135,34 +138,110 @@ export function getScanPhotos(): ScanPhoto[] {
 
 let lastPhotoAt = 0;
 let lastPhotoPlace: Vector3 | null = null;
+let lastKeptPlace: Vector3 | null = null;
+let lastKeptForward: Vector3 | null = null;
+
+/** High detail aims for about 2.5 kept frames a second while the camera is moving. */
+export const DETAIL_SHOT_GAP_MS = 380;
+export const DETAIL_MAX_SPEED = 1.6;
+export const DETAIL_STILL_METERS = 0.05;
+export const DETAIL_STILL_DOT = 0.985;
+export const DETAIL_PHOTO_CAP = 300;
+
+export type DetailKeep = "keep" | "fast" | "still";
+
+/** Reject a run, or a frame that has not moved or turned since the last kept photo. */
+export function detailPhotoDecision(input: {
+  place: Vector3 | null;
+  forward: Vector3 | null;
+  lastAttemptPlace: Vector3 | null;
+  lastKeptPlace: Vector3 | null;
+  lastKeptForward: Vector3 | null;
+  dtSeconds: number;
+}): DetailKeep {
+  if (!input.place) return "keep";
+  if (input.lastAttemptPlace) {
+    const step = dist(input.place, input.lastAttemptPlace);
+    const dt = Math.max(0.05, input.dtSeconds);
+    if (step / dt > DETAIL_MAX_SPEED) return "fast";
+  }
+  if (!input.lastKeptPlace) return "keep";
+  const moved = dist(input.place, input.lastKeptPlace);
+  const sameWay = input.forward && input.lastKeptForward ? directionDot(input.forward, input.lastKeptForward) : 1;
+  if (moved < DETAIL_STILL_METERS && sameWay > DETAIL_STILL_DOT) return "still";
+  return "keep";
+}
+
+function directionDot(a: Vector3, b: Vector3): number {
+  if (length(a) < 1e-6 || length(b) < 1e-6) return 1;
+  return dot(normalize(a), normalize(b));
+}
 
 export function addScanPhoto(photo: ScanPhoto): void {
   if (paused) return;
   const now = Date.now();
   const place = photoPosition(photo);
-  if (place && lastPhotoPlace && lastPhotoAt > 0) {
+  const forward = photoForward(photo);
+  if (detail) {
+    const decision = detailPhotoDecision({
+      place,
+      forward,
+      lastAttemptPlace: lastPhotoPlace,
+      lastKeptPlace,
+      lastKeptForward,
+      dtSeconds: lastPhotoAt > 0 ? (now - lastPhotoAt) / 1000 : 1,
+    });
+    lastPhotoAt = now;
+    lastPhotoPlace = place;
+    if (decision === "fast") {
+      noteCaptureWarning("Moving too fast. Slow the walk so the photos stay sharp.");
+      return;
+    }
+    if (decision === "still") return;
+    if (photos.length >= DETAIL_PHOTO_CAP) return;
+  } else if (place && lastPhotoPlace && lastPhotoAt > 0) {
     const speed = dist(place, lastPhotoPlace) / Math.max(0.25, (now - lastPhotoAt) / 1000);
     lastPhotoAt = now;
     lastPhotoPlace = place;
-    if (speed > (detail ? 0.55 : 0.85)) {
-      if (detail) noteCaptureWarning("Motion blur. Slow down and hold still between photos.");
-      return;
-    }
+    if (speed > 0.85) return;
+    if (photos.some((existing) => {
+      const other = photoPosition(existing);
+      return other ? dist(place, other) < 0.22 : false;
+    })) return;
   } else {
     lastPhotoAt = now;
     lastPhotoPlace = place;
   }
-  const overlap = detail ? 0.4 : 0.22;
-  if (place && photos.some((existing) => {
-    const other = photoPosition(existing);
-    return other ? dist(place, other) < overlap : false;
-  })) {
-    return;
-  }
-  if (detail && photos.length >= 150) return;
   photos.push(photo);
+  if (detail) {
+    lastKeptPlace = place;
+    lastKeptForward = forward;
+    spoolDetailPhoto(photo, photos.length);
+  }
   noteKeyframeCaptured(Math.round((photo.jpegBase64.length * 3) / 4));
   if (!detail && photos.length > 24) dropMostRedundant();
+}
+
+function onPhone(): boolean {
+  return typeof navigator !== "undefined" && navigator.product === "ReactNative";
+}
+
+function spoolDetailPhoto(photo: ScanPhoto, index: number): void {
+  if (!onPhone()) return;
+  const jpeg = photo.jpegBase64;
+  void (async () => {
+    try {
+      const { Directory, File, Paths } = await import("expo-file-system");
+      const { fromBase64 } = await import("../codec/base64");
+      const dir = new Directory(Paths.cache, "detail-capture");
+      dir.create({ intermediates: true, idempotent: true });
+      const file = new File(dir, `photo-${String(index).padStart(4, "0")}.jpg`);
+      if (!file.exists) file.create();
+      await file.write(fromBase64(jpeg));
+    } catch {
+      // The photo stays in memory until the face is saved.
+    }
+  })();
 }
 
 export function fusedCells(): { x: number; y: number; z: number; n: number }[] {
@@ -200,6 +279,26 @@ function photoPosition(photo: ScanPhoto): Vector3 | null {
     return { x: photo.worldFromCamera[12], y: photo.worldFromCamera[13], z: photo.worldFromCamera[14] };
   }
   return photo.position ?? null;
+}
+
+function photoForward(photo: ScanPhoto): Vector3 | null {
+  if (photo.forward) return photo.forward;
+  const matrix = photo.worldFromCamera;
+  if (!matrix || matrix.length !== 16) return null;
+  return { x: -matrix[8], y: -matrix[9], z: -matrix[10] };
+}
+
+function clearDetailSpool(): void {
+  if (!onPhone()) return;
+  void (async () => {
+    try {
+      const { Directory, Paths } = await import("expo-file-system");
+      const dir = new Directory(Paths.cache, "detail-capture");
+      if (dir.exists) dir.delete();
+    } catch {
+      // A leftover cache file does not affect the next scan.
+    }
+  })();
 }
 
 export function noteCaptureWarning(message: string): void {

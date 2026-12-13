@@ -17,7 +17,7 @@ test("a high pass lands on the outer ring", () => {
   const coverage = orbitCoverage(cameras, { x: 0, y: 0.8, z: 0 });
   assert.equal(coverage.filled[0], true);
   assert.equal(coverage.filled[2 * 12], true);
-  assert.match(orbitAdvice(coverage, 4), /80 to 150/);
+  assert.match(orbitAdvice(coverage, 4), /80 or more/);
 });
 
 test("an open side asks for another lap", () => {
