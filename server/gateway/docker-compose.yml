@@ -1,0 +1,32 @@
+services:
+  nodeodm:
+    image: opendronemap/nodeodm:gpu
+    restart: unless-stopped
+    gpus: all
+    expose:
+      - "3000"
+    volumes:
+      # Linux volume, not a Windows drive. tmp is linked onto this volume
+      # by nodeodm-entrypoint.sh so NodeODM can rename the upload into place.
+      - nodeodm-data:/var/www/data
+      - ./nodeodm-entrypoint.sh:/nodeodm-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/nodeodm-entrypoint.sh"]
+
+  gateway:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - nodeodm
+    ports:
+      - "8787:8787"
+    environment:
+      APP_KEY: ${APP_KEY:?Set APP_KEY in .env}
+      NODEODM_URL: http://nodeodm:3000
+      DATA_DIR: /data
+      PORT: "8787"
+    volumes:
+      - gateway-data:/data
+
+volumes:
+  gateway-data:
+  nodeodm-data:
