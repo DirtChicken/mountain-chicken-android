@@ -4,8 +4,9 @@ import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, assessAlignment, centersFromShotsGeoJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, meshFrameOffset, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb, cropToObject, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
+import { componentCount } from "./simplify.js";
 import { unzip } from "./zip.js";
 import { encode } from "jpeg-js";
 import { fitAtlas } from "./texture.js";
@@ -304,6 +305,20 @@ test("an identity OpenSfM pose sits at the origin", () => {
   assert.equal(center[2] + 0, 0);
 });
 
+test("a dense grid keeps one piece and lands near the triangle target", () => {
+  const mesh = gridMesh(24);
+  const target = 500;
+  const simplified = decimateMesh(mesh, target);
+  const triangles = simplified.faces.length / 3;
+  assert.ok(Math.abs(triangles - target) / target <= 0.15, `got ${triangles}`);
+  assert.equal(componentCount(simplified), 1);
+  const original = new Set<string>();
+  for (let index = 0; index < mesh.uvs.length; index += 2) original.add(`${mesh.uvs[index].toFixed(5)},${mesh.uvs[index + 1].toFixed(5)}`);
+  for (let index = 0; index < simplified.uvs.length; index += 2) {
+    assert.ok(original.has(`${simplified.uvs[index].toFixed(5)},${simplified.uvs[index + 1].toFixed(5)}`));
+  }
+});
+
 test("a dense sheet is decimated under the phone triangle cap and the atlas is unlit", () => {
   const positions = [];
   const uvs = [];
@@ -335,6 +350,51 @@ test("a dense sheet is decimated under the phone triangle cap and the atlas is u
   assert.doesNotMatch(json, /KHR_materials_unlit/);
   assert.match(json, /baseColorTexture/);
   assert.equal(built.triangles, 1);
+});
+
+test("shot points are used instead of a kilometre-scale translation", () => {
+  const centers = centersFromShotsGeoJson({
+    features: [
+      {
+        properties: { filename: "photo-1.jpg", rotation: [0, 0, 0], translation: [62000, 0, 0] },
+        geometry: { type: "Point", coordinates: [1.2, -0.4, 1.5] },
+      },
+    ],
+  });
+  assert.deepEqual(centers[0].center, [1.2, -0.4, 1.5]);
+  const offset = meshFrameOffset("+proj=tmerc\n1000 2000\n");
+  assert.ok(offset);
+  const shifted = centersFromShotsGeoJson({
+    features: [
+      {
+        properties: { filename: "photo-1.jpg" },
+        geometry: { type: "Point", coordinates: [1000.5, 2000.25, 3] },
+      },
+    ],
+  }, offset);
+  assert.ok(Math.abs(shifted[0].center[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(shifted[0].center[1] - 0.25) < 1e-6);
+  assert.equal(shifted[0].center[2], 3);
+});
+
+test("a wild camera fit is not shipped as a scale", () => {
+  const trusted = assessAlignment([
+    { source: [0, 0, 0], target: [1, 0, 0] },
+    { source: [1, 0, 0], target: [2, 0, 0] },
+    { source: [0, 1, 0], target: [1, 1, 0] },
+    { source: [0, 0, 1], target: [1, 0, 1] },
+  ]);
+  assert.equal(trusted.trusted, true);
+  assert.ok(trusted.scale != null && Math.abs(trusted.scale - 1) < 1e-6);
+  assert.ok(trusted.rms != null && trusted.rms < 0.01);
+  const wild = assessAlignment([
+    { source: [0, 0, 0], target: [0, 0, 0] },
+    { source: [100, 0, 0], target: [1, 0, 0] },
+    { source: [0, 100, 0], target: [0, 1, 0] },
+    { source: [0, 0, 100], target: [0, 0, 1] },
+  ]);
+  assert.equal(wild.trusted, false);
+  assert.ok(wild.scale != null && wild.scale < 0.5);
 });
 
 test("obj texture v is flipped into glTF", () => {
@@ -460,6 +520,51 @@ test("a failed job can be reprocessed without a JSON option", async () => {
   }
 });
 
+test("repackage uses the stored NodeODM zip", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mc-gateway-stored-"));
+  const store = new JobStore(dir);
+  const job = store.create();
+  job.taskId = "task-stored";
+  job.status = "complete";
+  store.write(job);
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(store.archivePath(job.id), storedZip([
+    { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") },
+    { name: "odm_texturing/atlas.jpg", data: tinyJpeg() },
+  ]));
+  const odm: OdmClient = {
+    reachable: async () => true,
+    createTask: async () => {
+      throw new Error("should not rerun");
+    },
+    taskInfo: async () => ({ status: 40, progress: 100 }),
+    downloadAll: async () => {
+      throw new Error("should use the stored zip");
+    },
+  };
+  const gateway = createGateway({ key: KEY, store, odm });
+  const port = await gateway.listen(0);
+  try {
+    const started = await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}/repackage`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    assert.equal(started.status, 202);
+    let status = "";
+    let message = "";
+    for (let i = 0; i < 30 && status !== "complete" && status !== "failed"; i++) {
+      const body = await (await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}`, { headers: { authorization: `Bearer ${KEY}` } })).json() as { status: string; message: string };
+      status = body.status;
+      message = body.message;
+      if (status !== "complete" && status !== "failed") await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(status, "complete", message);
+  } finally {
+    await gateway.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("obj triangles survive parsing", () => {
   const mesh = parseObj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
   assert.equal(mesh.faces.length, 3);
@@ -469,6 +574,26 @@ test("obj triangles survive parsing", () => {
 function tinyJpeg(): Buffer {
   const encoded = encode({ data: new Uint8Array(2 * 2 * 4).fill(180), width: 2, height: 2 }, 80);
   return Buffer.from(encoded.data);
+}
+
+function gridMesh(cells: number): { positions: number[]; uvs: number[]; faces: number[] } {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const faces: number[] = [];
+  const stride = cells + 1;
+  for (let y = 0; y <= cells; y++) {
+    for (let x = 0; x <= cells; x++) {
+      positions.push(x / cells, y / cells, Math.sin(x * 0.3) * 0.05);
+      uvs.push(x / cells, y / cells);
+    }
+  }
+  for (let y = 0; y < cells; y++) {
+    for (let x = 0; x < cells; x++) {
+      const a = y * stride + x;
+      faces.push(a, a + 1, a + stride, a + 1, a + stride + 1, a + stride);
+    }
+  }
+  return { positions, uvs, faces };
 }
 
 function identity(): number[] {

@@ -156,20 +156,245 @@ export function centersFromReconstruction(json: unknown): { name: string; center
   return centers;
 }
 
-/** shots.geojson keeps filename plus the same OpenSfM rotation and translation. */
-export function centersFromShotsGeoJson(json: unknown): { name: string; center: [number, number, number] }[] {
-  const features = (json as { features?: { properties?: { filename?: string; rotation?: number[]; translation?: number[] } }[] }).features;
+export type GeoOffset = { east: number; north: number; alt: number };
+
+/** odm_georeferencing/coords.txt: a proj line, then the easting/northing subtracted from the OBJ. */
+export function meshFrameOffset(text: string): GeoOffset | null {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const parts = lines[index].split(/\s+/).map(Number);
+    if (parts.length >= 2 && parts.every((value) => Number.isFinite(value))) {
+      return { east: parts[0], north: parts[1], alt: parts[2] ?? 0 };
+    }
+  }
+  return null;
+}
+
+type ShotFeature = {
+  properties?: { filename?: string };
+  geometry?: { type?: string; coordinates?: number[] };
+};
+
+/**
+ * Camera centres from the GeoJSON point, which is the same frame as the textured mesh.
+ * The rotation/translation properties are a different frame and can sit tens of kilometres away.
+ * A large georeferencing offset is removed when the points still include it.
+ */
+export function centersFromShotsGeoJson(json: unknown, offset?: GeoOffset | null): { name: string; center: [number, number, number] }[] {
+  const features = (json as { features?: ShotFeature[] }).features;
   if (!features) return [];
-  const centers: { name: string; center: [number, number, number] }[] = [];
+  const raw: { name: string; center: [number, number, number] }[] = [];
   for (const feature of features) {
     const name = feature.properties?.filename;
-    const rotation = feature.properties?.rotation;
-    const translation = feature.properties?.translation;
-    if (!name || !rotation || !translation) continue;
-    const center = opensfmCenter(rotation, translation);
-    if (center) centers.push({ name, center });
+    const coordinates = feature.geometry?.type === "Point" ? feature.geometry.coordinates : undefined;
+    if (!name || !coordinates || coordinates.length < 2) continue;
+    const x = Number(coordinates[0]);
+    const y = Number(coordinates[1]);
+    const z = Number(coordinates[2] ?? 0);
+    if (![x, y, z].every((value) => Number.isFinite(value))) continue;
+    raw.push({ name, center: [x, y, z] });
   }
-  return centers;
+  return placeInMeshFrame(raw, offset ?? null);
+}
+
+function placeInMeshFrame(
+  centers: { name: string; center: [number, number, number] }[],
+  offset: GeoOffset | null,
+): { name: string; center: [number, number, number] }[] {
+  if (!centers.length) return centers;
+  let maxAbs = 0;
+  for (const item of centers) maxAbs = Math.max(maxAbs, Math.abs(item.center[0]), Math.abs(item.center[1]));
+  const degrees = maxAbs > 20 && maxAbs <= 180;
+  const shifted = centers.map((item) => {
+    let [x, y, z] = item.center;
+    if (degrees) {
+      const radius = 6378137;
+      x = (x * Math.PI) / 180 * radius;
+      y = (y * Math.PI) / 180 * radius;
+    }
+    return { name: item.name, center: [x, y, z] as [number, number, number] };
+  });
+  if (!offset) return shifted;
+  let meanX = 0;
+  let meanY = 0;
+  for (const item of shifted) {
+    meanX += item.center[0];
+    meanY += item.center[1];
+  }
+  meanX /= shifted.length;
+  meanY /= shifted.length;
+  const origin = Math.hypot(offset.east, offset.north);
+  const nearOffset = Math.hypot(meanX - offset.east, meanY - offset.north);
+  const local = Math.hypot(meanX, meanY);
+  if (origin > 100 && nearOffset + 50 < local) {
+    return shifted.map((item) => ({
+      name: item.name,
+      center: [item.center[0] - offset.east, item.center[1] - offset.north, item.center[2] - offset.alt] as [number, number, number],
+    }));
+  }
+  return shifted;
+}
+
+export type AlignmentFit = { trusted: boolean; scale: number | null; rms: number | null; reason?: string };
+
+/** Reject a camera fit that would shrink the rock away or miss it by more than 10 cm. */
+export function assessAlignment(pairs: { source: [number, number, number]; target: [number, number, number] }[]): AlignmentFit {
+  if (pairs.length < 3) return { trusted: false, scale: null, rms: null, reason: "fewer than 3 camera pairs" };
+  const fit = umeyama(pairs);
+  if (!fit) return { trusted: false, scale: null, rms: null, reason: "the cameras do not fix a scale" };
+  if (fit.scale < 0.5 || fit.scale > 2) {
+    return { trusted: false, scale: fit.scale, rms: fit.rms, reason: `scale ${fit.scale.toFixed(3)} is outside 0.5 to 2` };
+  }
+  if (fit.rms > 0.1) {
+    return { trusted: false, scale: fit.scale, rms: fit.rms, reason: `rms ${(fit.rms * 100).toFixed(1)} cm is over 10 cm` };
+  }
+  return { trusted: true, scale: fit.scale, rms: fit.rms };
+}
+
+function umeyama(pairs: { source: [number, number, number]; target: [number, number, number] }[]): { scale: number; rms: number } | null {
+  const count = pairs.length;
+  const sourceMean = [0, 0, 0];
+  const targetMean = [0, 0, 0];
+  for (const pair of pairs) {
+    sourceMean[0] += pair.source[0];
+    sourceMean[1] += pair.source[1];
+    sourceMean[2] += pair.source[2];
+    targetMean[0] += pair.target[0];
+    targetMean[1] += pair.target[1];
+    targetMean[2] += pair.target[2];
+  }
+  for (let axis = 0; axis < 3; axis++) {
+    sourceMean[axis] /= count;
+    targetMean[axis] /= count;
+  }
+  const covariance = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  let variance = 0;
+  for (const pair of pairs) {
+    const s = [pair.source[0] - sourceMean[0], pair.source[1] - sourceMean[1], pair.source[2] - sourceMean[2]];
+    const t = [pair.target[0] - targetMean[0], pair.target[1] - targetMean[1], pair.target[2] - targetMean[2]];
+    variance += s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+    for (let row = 0; row < 3; row++) {
+      for (let column = 0; column < 3; column++) covariance[row][column] += t[row] * s[column];
+    }
+  }
+  if (variance < 1e-10) return null;
+  const { u, s, v } = svd3(covariance);
+  const product = mul(u, transpose(v));
+  const det = determinant(product);
+  const diagonal = [1, 1, det < 0 ? -1 : 1];
+  const rotation = mul(mul(u, diag(diagonal)), transpose(v));
+  const scale = (s[0] + s[1] + diagonal[2] * s[2]) / variance;
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  const rotatedMean = applyRotation(rotation, sourceMean);
+  const translation = [
+    targetMean[0] - scale * rotatedMean[0],
+    targetMean[1] - scale * rotatedMean[1],
+    targetMean[2] - scale * rotatedMean[2],
+  ];
+  let error = 0;
+  for (const pair of pairs) {
+    const moved = applyRotation(rotation, pair.source);
+    const dx = scale * moved[0] + translation[0] - pair.target[0];
+    const dy = scale * moved[1] + translation[1] - pair.target[1];
+    const dz = scale * moved[2] + translation[2] - pair.target[2];
+    error += dx * dx + dy * dy + dz * dz;
+  }
+  return { scale, rms: Math.sqrt(error / count) };
+}
+
+function applyRotation(rotation: number[][], point: number[]): number[] {
+  return [
+    rotation[0][0] * point[0] + rotation[0][1] * point[1] + rotation[0][2] * point[2],
+    rotation[1][0] * point[0] + rotation[1][1] * point[1] + rotation[1][2] * point[2],
+    rotation[2][0] * point[0] + rotation[2][1] * point[1] + rotation[2][2] * point[2],
+  ];
+}
+
+function transpose(matrix: number[][]): number[][] {
+  return matrix[0].map((_, column) => matrix.map((row) => row[column]));
+}
+
+function mul(a: number[][], b: number[][]): number[][] {
+  return a.map((row) => b[0].map((_, column) => row.reduce((sum, value, index) => sum + value * b[index][column], 0)));
+}
+
+function diag(values: number[]): number[][] {
+  return values.map((value, row) => values.map((_, column) => (row === column ? value : 0)));
+}
+
+function determinant(matrix: number[][]): number {
+  const [a, b, c] = matrix;
+  return a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+}
+
+function svd3(matrix: number[][]): { u: number[][]; s: number[]; v: number[][] } {
+  const ata = mul(transpose(matrix), matrix);
+  const eigen = jacobi(ata);
+  const values = eigen.values.map((value) => Math.max(0, value));
+  const order = [0, 1, 2].sort((a, b) => values[b] - values[a]);
+  const v = order.map((index) => eigen.vectors.map((row) => row[index]));
+  const vColumns = transpose(v);
+  const singular = order.map((index) => Math.sqrt(values[index]));
+  const av = mul(matrix, vColumns);
+  const u = [0, 1, 2].map((column) => {
+    if (singular[column] < 1e-10) return [column === 0 ? 1 : 0, column === 1 ? 1 : 0, column === 2 ? 1 : 0];
+    return av.map((row) => row[column] / singular[column]);
+  });
+  return { u: transpose(u), s: singular, v: vColumns };
+}
+
+function jacobi(matrix: number[][]): { values: number[]; vectors: number[][] } {
+  const a = matrix.map((row) => row.slice());
+  const vectors = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let iteration = 0; iteration < 24; iteration++) {
+    let p = 0;
+    let q = 1;
+    let largest = Math.abs(a[0][1]);
+    if (Math.abs(a[0][2]) > largest) {
+      p = 0;
+      q = 2;
+      largest = Math.abs(a[0][2]);
+    }
+    if (Math.abs(a[1][2]) > largest) {
+      p = 1;
+      q = 2;
+      largest = Math.abs(a[1][2]);
+    }
+    if (largest < 1e-12) break;
+    const app = a[p][p];
+    const aqq = a[q][q];
+    const apq = a[p][q];
+    const tau = (aqq - app) / (2 * apq);
+    const tangent = Math.sign(tau || 1) / (Math.abs(tau) + Math.sqrt(1 + tau * tau));
+    const cosine = 1 / Math.sqrt(1 + tangent * tangent);
+    const sine = tangent * cosine;
+    a[p][p] = app - tangent * apq;
+    a[q][q] = aqq + tangent * apq;
+    a[p][q] = 0;
+    a[q][p] = 0;
+    for (let k = 0; k < 3; k++) {
+      if (k === p || k === q) continue;
+      const aik = a[k][p];
+      const akq = a[k][q];
+      a[k][p] = a[p][k] = cosine * aik - sine * akq;
+      a[k][q] = a[q][k] = sine * aik + cosine * akq;
+    }
+    for (let k = 0; k < 3; k++) {
+      const vip = vectors[k][p];
+      const viq = vectors[k][q];
+      vectors[k][p] = cosine * vip - sine * viq;
+      vectors[k][q] = sine * vip + cosine * viq;
+    }
+  }
+  return { values: [a[0][0], a[1][1], a[2][2]], vectors };
 }
 
 export function pairCenters(

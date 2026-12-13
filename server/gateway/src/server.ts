@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, assessAlignment, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, meshFrameOffset, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -321,15 +321,18 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   const retryMs = options.setupRetryMs ?? [3000, 8000];
   const taskId = await runUntilBuilt(options, job, files, retryMs, taskOptions);
   const archive = await options.odm.downloadAll(taskId);
+  writeFileSync(options.store.archivePath(job.id), archive);
   await writePackagedModel(options, job, archive, new Date(started).toISOString());
 }
 
 async function repackageExisting(options: GatewayOptions, job: JobState): Promise<void> {
-  if (!job.taskId) throw new Error("This job has no NodeODM task to pack again");
+  const stored = options.store.archivePath(job.id);
+  if (!existsSync(stored) && !job.taskId) throw new Error("This job has no stored NodeODM result to pack again");
   job.status = "running";
-  job.message = "Downloading the finished NodeODM model to pack it again.";
+  job.message = existsSync(stored) ? "Packing the stored NodeODM result again." : "Downloading the finished NodeODM model to pack it again.";
   options.store.write(job);
-  const archive = await options.odm.downloadAll(job.taskId);
+  const archive = existsSync(stored) ? readFileSync(stored) : await options.odm.downloadAll(job.taskId!);
+  if (!existsSync(stored)) writeFileSync(stored, archive);
   await writePackagedModel(options, job, archive, job.report?.startedAt ?? job.createdAt);
 }
 
@@ -350,7 +353,16 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
   mkdirSync(dirname(modelPath), { recursive: true });
   writeFileSync(modelPath, built.glb);
   const finished = Date.now();
+  const centers = cameraCenters(filesInZip);
+  const pairs = pairCenters(centers, job.poses);
+  const fit = assessAlignment(pairs);
+  const shipped = pairs.length >= 3 && !fit.trusted ? [] : pairs;
+  writeFileSync(options.store.alignmentPath(job.id), JSON.stringify({ pairs: shipped, trusted: fit.trusted, scale: fit.scale, rms: fit.rms, reason: fit.reason }));
+  const pieces = `${built.parts} pieces share one texture so each stays under the phone's 16-bit index limit.`;
+  job.status = "complete";
+  job.progress = 100;
   job.report = {
+    ...job.report,
     options: job.report?.options ?? CLOSE_RANGE_OPTIONS,
     startedAt,
     finishedAt: new Date(finished).toISOString(),
@@ -362,20 +374,21 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
     textureHeight: built.textureHeight,
     textureBytes: built.textureBytes,
     parts: built.parts,
+    alignment: { trusted: fit.trusted, scale: fit.scale, rms: fit.rms, reason: fit.reason },
   };
-  const centers = cameraCenters(filesInZip);
-  const pairs = pairCenters(centers, job.poses);
-  writeFileSync(options.store.alignmentPath(job.id), JSON.stringify({ pairs }));
-  const pieces = `${built.parts} pieces share one texture so each stays under the phone's 16-bit index limit.`;
-  job.status = "complete";
-  job.progress = 100;
-  job.message = pairs.length >= 3
+  job.message = fit.trusted
     ? `Detailed model is ready to line up with the scan. ${pieces}`
-    : `Detailed model is ready in the photogrammetry frame (${pairs.length} camera pairs). ${pieces} The phone can still show it.`;
+    : `Detailed model is ready in the photogrammetry frame. The camera fit was not trusted${fit.reason ? ` (${fit.reason})` : ""}. ${pieces}`;
   options.store.write(job);
 }
 
 function cameraCenters(files: Map<string, Buffer>): { name: string; center: [number, number, number] }[] {
+  let offset = null;
+  for (const [name, bytes] of files) {
+    if (!/coords\.txt$/i.test(name)) continue;
+    offset = meshFrameOffset(bytes.toString("utf8"));
+    break;
+  }
   let best: { name: string; center: [number, number, number] }[] = [];
   for (const [name, bytes] of files) {
     if (!/reconstruction[^/]*\.json$/i.test(name)) continue;
@@ -390,7 +403,7 @@ function cameraCenters(files: Map<string, Buffer>): { name: string; center: [num
   for (const [name, bytes] of files) {
     if (!/shots\.geojson$/i.test(name)) continue;
     try {
-      const centers = centersFromShotsGeoJson(JSON.parse(bytes.toString("utf8")));
+      const centers = centersFromShotsGeoJson(JSON.parse(bytes.toString("utf8")), offset);
       if (centers.length > best.length) best = centers;
     } catch {
       // Same as above.

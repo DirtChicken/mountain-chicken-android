@@ -64,7 +64,8 @@ In the app, open Settings. Server URL `http://192.168.1.147:8787`. App key is th
 - High: feature-quality ultra, pc-quality ultra (depth maps at the photo size), `matcher-neighbors` 12, `min-num-features` 16000, mesh octree 12, mesh-size 600000, concurrency 6, atlas 8192. Ultra is slower than the 2.3.0 high preset. The crop should keep meshing on the rock instead of the whole wall.
 - When the phone sends the coverage-dome centre and radius, `auto-boundary` is off. After NodeODM finishes, the gateway crops the textured mesh to that cylinder in the corrected geo frame and keeps about 4 cm of floor under the rock. With no dome, `auto-boundary` stays on. A failed job can be started again with `POST /v1/jobs/<id>/reprocess`.
 - A photo with no 16-number pose is left out of the NodeODM task. `POST /v1/jobs/<id>/reprocess` starts a stuck job from the photos already stored. The id can be a unique prefix.
-- The textured OBJ and its JPEG atlas become one GLB. Texture `v` is flipped into glTF. The material is lit, not `KHR_materials_unlit`. The mesh is split so each piece has at most 65000 vertices and 16-bit indices.
+- The textured OBJ and its JPEG atlas become one GLB. Texture `v` is flipped into glTF. Edge collapse brings a large mesh down to about 400,000 triangles without breaking it into pieces, and each corner keeps its UV. The JPEG is the atlas pixels with no gamma darkening. The material is lit and carries normals. The mesh is split so each piece has at most 65000 vertices and 16-bit indices.
+- Camera centres come from `shots.geojson` point coordinates in the mesh frame (the georeferencing offset in `coords.txt` is removed when the points still include it). If the fit scale is outside 0.5–2 or the error is over 10 cm, `alignment.json` is marked untrusted and the bad pairs are left out. `POST /v1/jobs/<id>/repackage` packs the stored `odm-all.zip` again and does not rerun NodeODM.
 
 ## Where NodeODM stores the task
 

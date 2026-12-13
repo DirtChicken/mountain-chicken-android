@@ -234,11 +234,11 @@ function RockScene() {
   return (
     <ViroScene>
       {textured && !camera.lit ? (
-        <ViroAmbientLight color="#ffffff" intensity={560} />
+        <ViroAmbientLight color="#ffffff" intensity={1000} />
       ) : textured ? (
         <>
-          <ViroAmbientLight color="#ffffff" intensity={280} />
-          <ViroDirectionalLight color="#fff4e0" direction={[0.2, -1, -0.2]} intensity={700} />
+          <ViroAmbientLight color="#ffffff" intensity={860} />
+          <ViroDirectionalLight color="#ffffff" direction={[0.3, -1, -0.2]} intensity={180} />
         </>
       ) : (
         <>

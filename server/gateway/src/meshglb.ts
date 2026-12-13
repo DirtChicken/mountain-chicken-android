@@ -1,3 +1,4 @@
+import { simplifyMesh } from "./simplify.js";
 import { atlasFromImage } from "./texture.js";
 
 const MAX_VERTICES = 65000;
@@ -51,86 +52,11 @@ export function parseObj(text: string): ObjMesh {
   return { positions: outPositions, uvs: outUvs, faces };
 }
 
-/** Cluster vertices when NodeODM returns more than a phone can draw. UVs stay with the cluster. */
+/** Collapse edges down to the target. Corners keep their UVs, and the surface stays connected. */
 export function decimateMesh(mesh: ObjMesh, maxTriangles = MAX_TRIANGLES): ObjMesh {
   if (mesh.faces.length / 3 <= maxTriangles) return mesh;
-  let cell = initialCell(mesh, maxTriangles);
-  let next = cluster(mesh, cell);
-  for (let attempt = 0; attempt < 10 && next.faces.length / 3 > maxTriangles; attempt++) {
-    cell *= 1.6;
-    next = cluster(mesh, cell);
-  }
-  return next.faces.length >= 3 ? next : mesh;
-}
-
-function initialCell(mesh: ObjMesh, maxTriangles: number): number {
-  const count = mesh.positions.length / 3;
-  const triangles = Math.max(1, mesh.faces.length / 3);
-  const keep = Math.max(500, Math.floor(count * (maxTriangles / triangles)));
-  const min = [Infinity, Infinity, Infinity];
-  const max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < count; i++) {
-    for (let axis = 0; axis < 3; axis++) {
-      const value = mesh.positions[i * 3 + axis];
-      min[axis] = Math.min(min[axis], value);
-      max[axis] = Math.max(max[axis], value);
-    }
-  }
-  const size = max.map((value, axis) => Math.max(1e-4, value - min[axis]));
-  return Math.cbrt((size[0] * size[1] * size[2]) / keep);
-}
-
-function cluster(mesh: ObjMesh, cell: number): ObjMesh {
-  const count = mesh.positions.length / 3;
-  const min = [Infinity, Infinity, Infinity];
-  for (let i = 0; i < count; i++) {
-    for (let axis = 0; axis < 3; axis++) min[axis] = Math.min(min[axis], mesh.positions[i * 3 + axis]);
-  }
-  const step = Math.max(cell, 1e-6);
-  const groups = new Map<string, number>();
-  const positions: number[] = [];
-  const uvs: number[] = [];
-  const weights: number[] = [];
-  const remap = new Array<number>(count);
-  for (let i = 0; i < count; i++) {
-    const x = mesh.positions[i * 3];
-    const y = mesh.positions[i * 3 + 1];
-    const z = mesh.positions[i * 3 + 2];
-    const u = mesh.uvs[i * 2] ?? 0;
-    const v = mesh.uvs[i * 2 + 1] ?? 0;
-    const key = `${Math.floor((x - min[0]) / step)},${Math.floor((y - min[1]) / step)},${Math.floor((z - min[2]) / step)},${Math.round(u * 4)},${Math.round(v * 4)}`;
-    let id = groups.get(key);
-    if (id == null) {
-      id = weights.length;
-      groups.set(key, id);
-      positions.push(0, 0, 0);
-      uvs.push(0, 0);
-      weights.push(0);
-    }
-    remap[i] = id;
-    weights[id] += 1;
-    positions[id * 3] += x;
-    positions[id * 3 + 1] += y;
-    positions[id * 3 + 2] += z;
-    uvs[id * 2] += mesh.uvs[i * 2] ?? 0;
-    uvs[id * 2 + 1] += mesh.uvs[i * 2 + 1] ?? 0;
-  }
-  for (let id = 0; id < weights.length; id++) {
-    const weight = weights[id] || 1;
-    positions[id * 3] /= weight;
-    positions[id * 3 + 1] /= weight;
-    positions[id * 3 + 2] /= weight;
-    uvs[id * 2] /= weight;
-    uvs[id * 2 + 1] /= weight;
-  }
-  const faces: number[] = [];
-  for (let i = 0; i < mesh.faces.length; i += 3) {
-    const a = remap[mesh.faces[i]];
-    const b = remap[mesh.faces[i + 1]];
-    const c = remap[mesh.faces[i + 2]];
-    if (a !== b && b !== c && a !== c) faces.push(a, b, c);
-  }
-  return { positions, uvs, faces };
+  const simplified = simplifyMesh(mesh, maxTriangles);
+  return simplified.faces.length >= 3 ? simplified : mesh;
 }
 
 export type CropBounds = { center: [number, number, number]; radius: number };
@@ -262,16 +188,19 @@ export function meshToGlb(parts: MeshPart[], jpeg: Uint8Array | null): Uint8Arra
         max[axis] = Math.max(max[axis], value);
       }
     }
+    const normals = vertexNormals(part.positions, part.indices);
     const positionView = push(new Uint8Array(part.positions.buffer));
+    const normalView = push(new Uint8Array(normals.buffer));
     const uvView = push(new Uint8Array(part.uvs.buffer));
     const indexView = push(new Uint8Array(part.indices.buffer));
     const positionAccessor = accessors.length;
     accessors.push({ bufferView: positionView, componentType: 5126, count, type: "VEC3", min, max });
+    accessors.push({ bufferView: normalView, componentType: 5126, count, type: "VEC3" });
     accessors.push({ bufferView: uvView, componentType: 5126, count, type: "VEC2" });
     accessors.push({ bufferView: indexView, componentType: 5123, count: part.indices.length, type: "SCALAR" });
     primitives.push({
-      attributes: { POSITION: positionAccessor, TEXCOORD_0: positionAccessor + 1 },
-      indices: positionAccessor + 2,
+      attributes: { POSITION: positionAccessor, NORMAL: positionAccessor + 1, TEXCOORD_0: positionAccessor + 2 },
+      indices: positionAccessor + 3,
       material: 0,
     });
   }
@@ -346,6 +275,40 @@ export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxV
 
 export function objToGlb(objText: string, jpeg: Uint8Array | null, maxVertices = MAX_VERTICES): Uint8Array {
   return buildTexturedGlb(objText, jpeg, maxVertices).glb;
+}
+
+function vertexNormals(positions: Float32Array, indices: Uint16Array): Float32Array {
+  const normals = new Float32Array(positions.length);
+  for (let index = 0; index < indices.length; index += 3) {
+    const a = indices[index] * 3;
+    const b = indices[index + 1] * 3;
+    const c = indices[index + 2] * 3;
+    const ux = positions[b] - positions[a];
+    const uy = positions[b + 1] - positions[a + 1];
+    const uz = positions[b + 2] - positions[a + 2];
+    const vx = positions[c] - positions[a];
+    const vy = positions[c + 1] - positions[a + 1];
+    const vz = positions[c + 2] - positions[a + 2];
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    for (const corner of [a, b, c]) {
+      normals[corner] += nx;
+      normals[corner + 1] += ny;
+      normals[corner + 2] += nz;
+    }
+  }
+  for (let index = 0; index < normals.length; index += 3) {
+    const length = Math.hypot(normals[index], normals[index + 1], normals[index + 2]);
+    if (length < 1e-12) {
+      normals[index + 1] = 1;
+      continue;
+    }
+    normals[index] /= length;
+    normals[index + 1] /= length;
+    normals[index + 2] /= length;
+  }
+  return normals;
 }
 
 function align4(value: number): number {

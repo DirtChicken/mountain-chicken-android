@@ -21,6 +21,7 @@ export type JobReport = {
   textureHeight?: number;
   textureBytes?: number;
   parts?: number;
+  alignment?: { trusted: boolean; scale: number | null; rms: number | null; reason?: string };
 };
 
 export type JobState = {
@@ -94,6 +95,10 @@ export class JobStore {
 
   alignmentPath(id: string): string {
     return join(this.root, id, "alignment.json");
+  }
+
+  archivePath(id: string): string {
+    return join(this.root, id, "odm-all.zip");
   }
 }
 
