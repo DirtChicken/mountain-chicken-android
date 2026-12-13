@@ -30,6 +30,8 @@ export type JobState = {
   progress: number;
   message: string;
   taskId: string | null;
+  preset?: "quick" | "high";
+  stage?: string;
   photos: Record<string, PhotoState>;
   poses: Record<string, PoseRecord>;
   report?: JobReport;

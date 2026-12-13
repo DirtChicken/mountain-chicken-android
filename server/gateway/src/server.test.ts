@@ -18,14 +18,16 @@ test("close-range options ask NodeODM for a high mesh and skip the orthophoto", 
   const names = new Map(CLOSE_RANGE_OPTIONS.map((option) => [option.name, option.value]));
   assert.equal(names.get("feature-quality"), "high");
   assert.equal(names.get("pc-quality"), "high");
-  assert.equal(names.get("mesh-octree-depth"), "11");
-  assert.equal(names.get("mesh-size"), "200000");
+  assert.equal(names.get("mesh-octree-depth"), "12");
+  assert.equal(names.get("mesh-size"), "300000");
+  assert.equal(names.get("feature-type"), "sift");
+  assert.equal(names.get("matcher-neighbors"), "12");
   assert.equal(names.get("use-3dmesh"), "true");
   assert.equal(names.get("texturing-single-material"), "true");
   assert.equal(names.get("texturing-keep-unseen-faces"), "false");
   assert.equal(names.get("skip-orthophoto"), "true");
   assert.equal(names.get("skip-report"), "true");
-  assert.equal(names.get("max-concurrency"), "4");
+  assert.equal(names.get("max-concurrency"), "6");
 });
 
 test("NodeODM's errorMessage is the text the phone should show", () => {

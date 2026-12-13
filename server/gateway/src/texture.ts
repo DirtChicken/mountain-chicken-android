@@ -1,7 +1,7 @@
 import { inflateSync } from "node:zlib";
 import { decode, encode } from "jpeg-js";
 
-export const MAX_ATLAS = 4096;
+export const MAX_ATLAS = 8192;
 
 export type Atlas = { bytes: Uint8Array; width: number; height: number };
 

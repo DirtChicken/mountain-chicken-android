@@ -1,14 +1,10 @@
 /**
- * Close-range rock options for a Quadro P2000 (5 GB) and 32 GB RAM.
- * Octree depth 11, not 12, and four threads keep the Poisson step and the GPU feature match inside that budget.
- * mesh-size is a vertex cap (about 400k triangles). The gateway still decimates past that.
- * gps-accuracy is the ARCore geo.txt prior in meters. Photos have no GPS, and the orthophoto is skipped.
+ * Shared close-range settings. gps-accuracy is the ARCore geo.txt prior in meters.
+ * feature-type sift is the GPU extractor in the NodeODM GPU image.
+ * matcher-neighbors stops OpenSfM matching every photo to every other photo.
  */
-export const CLOSE_RANGE_OPTIONS: { name: string; value: string }[] = [
-  { name: "feature-quality", value: "high" },
-  { name: "pc-quality", value: "high" },
-  { name: "mesh-octree-depth", value: "11" },
-  { name: "mesh-size", value: "200000" },
+const SHARED_OPTIONS: { name: string; value: string }[] = [
+  { name: "feature-type", value: "sift" },
   { name: "use-3dmesh", value: "true" },
   { name: "texturing-single-material", value: "true" },
   { name: "texturing-keep-unseen-faces", value: "false" },
@@ -17,10 +13,54 @@ export const CLOSE_RANGE_OPTIONS: { name: string; value: string }[] = [
   { name: "skip-report", value: "true" },
   { name: "auto-boundary", value: "true" },
   { name: "pc-filter", value: "2.5" },
-  { name: "gps-accuracy", value: "0.2" },
+  { name: "gps-accuracy", value: "0.08" },
   { name: "optimize-disk-space", value: "true" },
-  { name: "max-concurrency", value: "4" },
 ];
+
+/** About 8–12 minutes on this PC. Sharper mesh and an 8192 atlas. Depth 12 uses RAM, not the 5 GB GPU. */
+export const HIGH_OPTIONS: { name: string; value: string }[] = [
+  { name: "feature-quality", value: "high" },
+  { name: "pc-quality", value: "high" },
+  { name: "min-num-features", value: "10000" },
+  { name: "matcher-neighbors", value: "12" },
+  { name: "mesh-octree-depth", value: "12" },
+  { name: "mesh-size", value: "300000" },
+  { name: "max-concurrency", value: "6" },
+  ...SHARED_OPTIONS,
+];
+
+/** About 4–6 minutes. Medium depth and a smaller mesh. Matching only the 6 nearest photos. */
+export const QUICK_OPTIONS: { name: string; value: string }[] = [
+  { name: "feature-quality", value: "medium" },
+  { name: "pc-quality", value: "medium" },
+  { name: "min-num-features", value: "8000" },
+  { name: "matcher-neighbors", value: "6" },
+  { name: "mesh-octree-depth", value: "11" },
+  { name: "mesh-size", value: "120000" },
+  { name: "max-concurrency", value: "8" },
+  ...SHARED_OPTIONS,
+];
+
+export const CLOSE_RANGE_OPTIONS = HIGH_OPTIONS;
+
+export type ProcessPreset = "quick" | "high";
+
+export function optionsForPreset(preset: ProcessPreset | undefined): { name: string; value: string }[] {
+  return preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS;
+}
+
+export function atlasLimitForPreset(preset: ProcessPreset | undefined): number {
+  return preset === "quick" ? 4096 : 8192;
+}
+
+/** NodeODM reports one percent. These bands match the usual close-range stage order. */
+export function stageFromOdmProgress(progress: number): string {
+  if (progress < 18) return "Aligning photos";
+  if (progress < 42) return "Building point cloud";
+  if (progress < 78) return "Meshing";
+  if (progress < 96) return "Texturing";
+  return "Finishing";
+}
 
 export type PoseRecord = {
   name: string;
@@ -161,7 +201,7 @@ export function isRetryableOdmFailure(input: { status?: number; error?: string; 
 
 export type OdmClient = {
   reachable(): Promise<boolean>;
-  createTask(files: { name: string; bytes: Buffer }[]): Promise<string>;
+  createTask(files: { name: string; bytes: Buffer }[], options?: { name: string; value: string }[]): Promise<string>;
   taskInfo(uuid: string): Promise<OdmInfo>;
   downloadAll(uuid: string): Promise<Buffer>;
 };
@@ -177,7 +217,7 @@ export function nodeOdmClient(baseUrl: string): OdmClient {
         return false;
       }
     },
-    async createTask(files) {
+    async createTask(files, options = CLOSE_RANGE_OPTIONS) {
       const packed = multipart([
         ...files.map((file) => ({
           name: "images",
@@ -185,7 +225,7 @@ export function nodeOdmClient(baseUrl: string): OdmClient {
           type: file.name.endsWith(".txt") || file.name.endsWith(".json") ? "application/json" : "image/jpeg",
           body: file.bytes,
         })),
-        { name: "options", type: "application/json", body: Buffer.from(JSON.stringify(CLOSE_RANGE_OPTIONS)) },
+        { name: "options", type: "application/json", body: Buffer.from(JSON.stringify(options)) },
       ]);
       const response = await fetch(`${root}/task/new`, { method: "POST", headers: { "content-type": packed.type }, body: new Uint8Array(packed.body) });
       if (!response.ok) throw new Error(`NodeODM refused the task (${response.status})`);

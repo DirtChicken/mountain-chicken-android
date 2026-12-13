@@ -263,9 +263,9 @@ export type GlbBuild = {
   textureBytes: number;
 };
 
-export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxVertices = MAX_VERTICES): GlbBuild {
+export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxVertices = MAX_VERTICES, maxAtlas = 8192): GlbBuild {
   const mesh = decimateMesh(parseObj(objText));
-  const atlas = image && image.length ? atlasFromImage(image) : null;
+  const atlas = image && image.length ? atlasFromImage(image, maxAtlas) : null;
   const parts = splitMesh(mesh, maxVertices);
   return {
     glb: meshToGlb(parts, atlas ? atlas.bytes : null),

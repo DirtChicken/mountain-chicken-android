@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, pairCenters, type OdmClient, type OdmInfo, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -111,6 +111,8 @@ async function route(options: GatewayOptions, request: IncomingMessage, response
       send(response, 202, state);
       return;
     }
+    const preset = url.searchParams.get("preset") === "quick" ? "quick" : "high";
+    state.preset = preset;
     state.status = "queued";
     state.message = "Handing the photos to NodeODM.";
     options.store.write(state);
@@ -205,7 +207,7 @@ async function runUntilBuilt(
     }
     let taskId: string;
     try {
-      taskId = await options.odm.createTask(files);
+      taskId = await options.odm.createTask(files, optionsForPreset(job.preset));
     } catch (error) {
       lastError = error instanceof Error ? error.message : "NodeODM could not be reached";
       if (attempt < maxAttempts - 1 && isRetryableOdmFailure({ thrown: error })) continue;
@@ -234,12 +236,13 @@ async function pollTask(options: GatewayOptions, job: JobState, taskId: string):
       return { done: false, retry: isRetryableOdmFailure({ thrown: error }), error: message };
     }
     job.progress = info.progress;
+    job.stage = stageFromOdmProgress(info.progress);
     if (info.status === 30) {
       const error = info.error || "NodeODM failed";
       return { done: false, retry: isRetryableOdmFailure(info), error };
     }
     if (info.status === 40) return { done: true };
-    job.message = `NodeODM ${Math.round(info.progress)}%.`;
+    job.message = `${job.stage} ${Math.round(info.progress)}%.`;
     options.store.write(job);
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
@@ -278,7 +281,7 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
   if (!texture) {
     throw new Error("NodeODM finished the mesh without a texture atlas. No PNG or JPEG map_Kd was in the result, so the model was not marked complete.");
   }
-  const built = buildTexturedGlb(obj, new Uint8Array(texture));
+  const built = buildTexturedGlb(obj, new Uint8Array(texture), undefined, atlasLimitForPreset(job.preset));
   if (!built.textureWidth || !built.textureBytes) {
     throw new Error("The texture atlas could not be packed into the GLB.");
   }
