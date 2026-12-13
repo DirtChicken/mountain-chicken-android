@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, boundaryGeoJson, boundsInGeo, camerasJson, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -52,13 +52,23 @@ async function route(options: GatewayOptions, request: IncomingMessage, response
     send(response, 401, { error: "Missing or wrong app key" });
     return;
   }
+  if (request.method === "GET" && url.pathname === "/v1/auth") {
+    send(response, 200, { ok: true });
+    return;
+  }
   const photo = /^\/v1\/jobs\/([^/]+)\/photos\/([^/]+)$/.exec(url.pathname);
   const pose = /^\/v1\/jobs\/([^/]+)\/photos\/([^/]+)\/pose$/.exec(url.pathname);
   const job = /^\/v1\/jobs\/([^/]+)$/.exec(url.pathname);
   const model = /^\/v1\/jobs\/([^/]+)\/model\.glb$/.exec(url.pathname);
   const alignment = /^\/v1\/jobs\/([^/]+)\/alignment\.json$/.exec(url.pathname);
   if (request.method === "POST" && url.pathname === "/v1/jobs") {
-    send(response, 201, options.store.create());
+    const created = options.store.create();
+    const version = headerVersion(request);
+    if (version) {
+      created.appVersion = version;
+      options.store.write(created);
+    }
+    send(response, 201, created);
     return;
   }
   if (photo && request.method === "GET") {
@@ -101,28 +111,18 @@ async function route(options: GatewayOptions, request: IncomingMessage, response
     send(response, 202, options.store.read(state.id));
     return;
   }
+  const reprocessMatch = request.method === "POST" ? /^\/v1\/jobs\/([^/]+)\/reprocess$/.exec(url.pathname) : null;
+  if (reprocessMatch) {
+    const state = options.store.find(decodeURIComponent(reprocessMatch[1]));
+    if (!state) return send(response, 404, { error: "No such job" });
+    await beginProcessing(options, state, request, url, response);
+    return;
+  }
   if (request.method === "POST" && /^\/v1\/jobs\/([^/]+)\/start$/.exec(url.pathname)) {
     const id = /^\/v1\/jobs\/([^/]+)\/start$/.exec(url.pathname)?.[1] ?? "";
     const state = options.store.read(id);
     if (!state) return send(response, 404, { error: "No such job" });
-    const ready = Object.values(state.photos).filter((item) => item.complete).length;
-    if (ready < 2) return send(response, 409, { error: "Need at least two complete photos" });
-    if (state.status === "running") {
-      send(response, 202, state);
-      return;
-    }
-    const preset = url.searchParams.get("preset") === "quick" ? "quick" : "high";
-    state.preset = preset;
-    state.status = "queued";
-    state.message = "Handing the photos to NodeODM.";
-    options.store.write(state);
-    void processJob(options, state).catch((error: unknown) => {
-      const latest = options.store.read(state.id) ?? state;
-      latest.status = "failed";
-      latest.message = error instanceof Error ? error.message : "Processing failed";
-      options.store.write(latest);
-    });
-    send(response, 202, options.store.read(id));
+    await beginProcessing(options, state, request, url, response);
     return;
   }
   if (job && request.method === "GET") {
@@ -177,6 +177,62 @@ async function uploadChunk(store: JobStore, id: string, rawName: string, request
   send(response, 200, state.photos[name]);
 }
 
+function headerVersion(request: IncomingMessage): string {
+  const value = request.headers["x-mc-version"];
+  return typeof value === "string" ? value.slice(0, 32) : "";
+}
+
+function validMatrix(matrix: number[] | undefined): boolean {
+  return Array.isArray(matrix) && matrix.length === 16 && matrix.every((value) => Number.isFinite(value));
+}
+
+function posedPhotoNames(state: JobState): string[] {
+  return Object.entries(state.photos)
+    .filter(([name, photo]) => photo.complete && validMatrix(state.poses[name]?.worldFromCamera))
+    .map(([name]) => name);
+}
+
+async function beginProcessing(options: GatewayOptions, state: JobState, request: IncomingMessage, url: URL, response: ServerResponse): Promise<void> {
+  if (state.status === "running") {
+    send(response, 202, state);
+    return;
+  }
+  const raw = await readBody(request);
+  let extra: { appVersion?: string; preset?: string; bounds?: { center?: number[]; radius?: number } } = {};
+  if (raw.length) {
+    try {
+      extra = JSON.parse(raw.toString("utf8")) as typeof extra;
+    } catch {
+      extra = {};
+    }
+  }
+  const preset: ProcessPreset = extra.preset === "quick" || url.searchParams.get("preset") === "quick" ? "quick" : "high";
+  state.preset = preset;
+  const version = extra.appVersion || headerVersion(request);
+  if (version) state.appVersion = version.slice(0, 32);
+  const center = extra.bounds?.center;
+  const radius = extra.bounds?.radius;
+  if (center && center.length === 3 && center.every((value) => Number.isFinite(value)) && typeof radius === "number" && radius > 0) {
+    state.bounds = { center: [center[0], center[1], center[2]], radius };
+  }
+  const ready = posedPhotoNames(state);
+  if (ready.length < 2) {
+    const skipped = Object.values(state.photos).filter((item) => item.complete).length - ready.length;
+    send(response, 409, { error: `Need at least two photos with a pose. ${skipped} photo${skipped === 1 ? "" : "s"} had no usable pose and will be left out.` });
+    return;
+  }
+  state.status = "queued";
+  state.message = `Handing ${ready.length} posed photos to NodeODM.`;
+  options.store.write(state);
+  void processJob(options, state).catch((error: unknown) => {
+    const latest = options.store.read(state.id) ?? state;
+    latest.status = "failed";
+    latest.message = error instanceof Error ? error.message : "Processing failed";
+    options.store.write(latest);
+  });
+  send(response, 202, options.store.read(state.id));
+}
+
 async function savePose(store: JobStore, id: string, rawName: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
   const state = store.read(id);
   if (!state) return send(response, 404, { error: "No such job" });
@@ -207,7 +263,7 @@ async function runUntilBuilt(
     }
     let taskId: string;
     try {
-      taskId = await options.odm.createTask(files, optionsForPreset(job.preset));
+      taskId = await options.odm.createTask(files, optionsForPreset(job.preset, Boolean(job.bounds)));
     } catch (error) {
       lastError = error instanceof Error ? error.message : "NodeODM could not be reached";
       if (attempt < maxAttempts - 1 && isRetryableOdmFailure({ thrown: error })) continue;
@@ -249,14 +305,17 @@ async function pollTask(options: GatewayOptions, job: JobState, taskId: string):
 }
 
 async function processJob(options: GatewayOptions, job: JobState): Promise<void> {
-  const files = Object.entries(job.photos)
-    .filter(([, photo]) => photo.complete)
-    .map(([name]) => ({ name, bytes: readFileSync(options.store.photoPath(job.id, name)) }));
-  const poses = Object.values(job.poses);
+  const names = posedPhotoNames(job);
+  const files = names.map((name) => ({ name, bytes: readFileSync(options.store.photoPath(job.id, name)) }));
+  const poses = names.map((name) => job.poses[name]).filter((pose): pose is PoseRecord => Boolean(pose));
   files.push({ name: "poses.json", bytes: Buffer.from(JSON.stringify(poses)) });
-  if (poses.length) files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
+  if (poses.length) {
+    files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
+    files.push({ name: "cameras.json", bytes: Buffer.from(camerasJson(poses)) });
+  }
+  if (job.bounds) files.push({ name: "boundary.json", bytes: Buffer.from(boundaryGeoJson(job.bounds)) });
   const started = Date.now();
-  job.report = { options: CLOSE_RANGE_OPTIONS, startedAt: new Date(started).toISOString() };
+  job.report = { options: optionsForPreset(job.preset, Boolean(job.bounds)), startedAt: new Date(started).toISOString() };
   const retryMs = options.setupRetryMs ?? [3000, 8000];
   const taskId = await runUntilBuilt(options, job, files, retryMs);
   const archive = await options.odm.downloadAll(taskId);
@@ -281,7 +340,7 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
   if (!texture) {
     throw new Error("NodeODM finished the mesh without a texture atlas. No PNG or JPEG map_Kd was in the result, so the model was not marked complete.");
   }
-  const built = buildTexturedGlb(obj, new Uint8Array(texture), undefined, atlasLimitForPreset(job.preset));
+  const built = buildTexturedGlb(obj, new Uint8Array(texture), undefined, atlasLimitForPreset(job.preset), job.bounds ? boundsInGeo(job.bounds) : null);
   if (!built.textureWidth || !built.textureBytes) {
     throw new Error("The texture atlas could not be packed into the GLB.");
   }
@@ -290,7 +349,7 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
   writeFileSync(modelPath, built.glb);
   const finished = Date.now();
   job.report = {
-    options: CLOSE_RANGE_OPTIONS,
+    options: job.report?.options ?? CLOSE_RANGE_OPTIONS,
     startedAt,
     finishedAt: new Date(finished).toISOString(),
     seconds: Math.round((finished - Date.parse(startedAt)) / 1000),

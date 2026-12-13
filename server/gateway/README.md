@@ -58,12 +58,13 @@ In the app, open Settings. Server URL `http://192.168.1.147:8787`. App key is th
 - `Authorization: Bearer <APP_KEY>` on every route except `/health`.
 - Photos upload in chunks (`Content-Range: bytes start-end/total`). A dropped upload continues from the last byte.
 - Each photo can include an ARCore pose and intrinsics. Those are stored as `poses.json`. A `geo.txt` in a local meter frame is also sent to NodeODM as a camera prior. The phone still computes the final scale, rotation, and translation from NodeODM's camera positions, so holds stay on the rough scan.
-- The phone chooses Quick or High when it sends the photos. Both use GPU SIFT (`feature-type sift`), ARCore positions in `geo.txt` (`gps-accuracy` 0.08 m), and `matcher-neighbors` so OpenSfM does not match every photo to every other photo.
-- Quick is the faster preset: feature and pc quality medium, `matcher-neighbors` 6, `min-num-features` 8000, mesh octree 11, mesh-size 120000, concurrency 8, atlas 4096. On the 526 second 103-photo run, expect roughly 4–6 minutes. Most of the saving is meshing and matching.
-- High is the sharper preset: feature and pc quality high, `matcher-neighbors` 12, `min-num-features` 10000, mesh octree 12, mesh-size 300000, concurrency 6, atlas 8192. Expect about 8–12 minutes. Octree 12 is heavier than the old depth 11 / 200000 vertex mesh. The 5 GB GPU is used for SIFT, not for meshing. 65 GB of RAM is the reason depth 12 is allowed. If a High job runs out of memory, use Quick.
-- The previous single preset was feature-quality high, pc-quality high, octree 11, mesh-size 200000, no SIFT flag, no neighbor limit, concurrency 4, atlas 4096. That 103-photo job took 526 seconds (OpenSfM 76, dense 83, mesh 239, texture 55).
-- There is no GPS. ARCore camera centers go in as `geo.txt` in a local meter frame (`gps-accuracy` 0.2 m) so the mesh keeps a real scale. The phone still lines that mesh up with the scan.
-- The textured OBJ (`odm_texturing`) and its JPEG atlas become one GLB. The atlas is capped at 4096 pixels and JPEG-compressed. The mesh is capped around 400,000 triangles and split so each piece has at most 65000 vertices and 16-bit indices. The material is unlit so the photo is not washed out by a second light.
+- The phone chooses Quick or High when it sends the photos. Both use GPU SIFT (`feature-type sift`), ARCore intrinsics in `cameras.json`, and `matcher-neighbors`.
+- `geo.txt` is easting, northing, altitude as `x, -z, y` from ARCore. That keeps a right-handed frame. `gps-accuracy` is 0.5 m so bundle adjustment can move off a rough prior. The phone still lines the finished mesh up with the scan.
+- Quick: feature-quality high, pc-quality high, `matcher-neighbors` 6, `min-num-features` 12000, mesh octree 11, mesh-size 250000, concurrency 8, atlas 4096.
+- High: feature-quality ultra, pc-quality ultra (depth maps at the photo size), `matcher-neighbors` 12, `min-num-features` 16000, mesh octree 12, mesh-size 600000, concurrency 6, atlas 8192. Ultra is slower than the 2.3.0 high preset. The crop should keep meshing on the rock instead of the whole wall.
+- When the phone sends the coverage-dome centre and radius, `auto-boundary` is off and `boundary.json` limits the reconstruction. The gateway also crops the textured mesh to that cylinder and drops floor that sits more than 4 cm under the rock.
+- A photo with no 16-number pose is left out of the NodeODM task. `POST /v1/jobs/<id>/reprocess` starts a stuck job from the photos already stored. The id can be a unique prefix.
+- The textured OBJ and its JPEG atlas become one GLB. Texture `v` is flipped into glTF. The material is lit, not `KHR_materials_unlit`. The mesh is split so each piece has at most 65000 vertices and 16-bit indices.
 
 ## Where NodeODM stores the task
 
@@ -73,19 +74,22 @@ Compose now stores `/var/www/data` on the named volume `nodeodm-data`. The conta
 
 ## Stop and update
 
-The gateway on this PC is a copy of `server\gateway`, currently at `C:\mountain-chicken-gateway`. Copy the updated folder over that copy and leave the existing `.env` in place (`APP_KEY` stays; `NODEODM_DATA` is ignored). Then recreate both containers. Do not add `-v`. That flag would delete the new volume.
+The gateway on this PC is a copy of `server\gateway`, currently at `C:\mountain-chicken-gateway`. Copy `server\gateway\src` over `C:\mountain-chicken-gateway\src`. Do not copy or edit `.env`. Do not run `docker compose down -v`. That `-v` deletes the NodeODM volume `mountain-chicken-gateway_nodeodm-data`.
 
 ```powershell
 cd C:\mountain-chicken-gateway
-docker compose down
-docker compose up -d --build
-docker compose ps
+docker compose up -d --build gateway
 curl http://127.0.0.1:8787/health
 ```
 
-`docker compose down` does not delete `D:\nodeodm-data` and does not delete the `nodeodm-data` volume. After this, open the rock on the phone and tap **Retry upload**. The photos are already on the phone.
+To start a job that already has its photos but never reached NodeODM (the last photo had no pose), use reprocess. Photos without a pose are left out.
 
-To pack an existing NodeODM result again (texture and camera pairs) without another 10 minute run, use the gateway job id or its first characters. `?rerun=1` submits the stored photos to NodeODM from scratch.
+```powershell
+curl -X POST -H "Authorization: Bearer $env:APP_KEY" "http://127.0.0.1:8787/v1/jobs/40ac1329/reprocess?preset=high"
+curl -X POST -H "Authorization: Bearer $env:APP_KEY" "http://127.0.0.1:8787/v1/jobs/0d73bbe2/reprocess?preset=high"
+```
+
+To pack an existing NodeODM result again without another run, use repackage. `?rerun=1` submits the stored photos from scratch.
 
 ```powershell
 curl -X POST -H "Authorization: Bearer $env:APP_KEY" http://127.0.0.1:8787/v1/jobs/503b9757/repackage

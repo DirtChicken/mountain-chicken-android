@@ -79,7 +79,7 @@ const camera = {
   yawVelocity: 0,
   pitchVelocity: 0,
   inertia: null as ReturnType<typeof setInterval> | null,
-  lit: false,
+  lit: true,
 };
 
 let bumpView = () => {};
@@ -204,6 +204,11 @@ function beginPinch(touches: readonly { pageX: number; pageY: number }[]): void 
   camera.midY = (touches[0].pageY + touches[1].pageY) / 2;
 }
 
+function frameTarget(): SurfaceMesh | null {
+  if (camera.hitMesh && camera.hitMesh.indices.length >= 3) return camera.hitMesh;
+  return camera.mesh;
+}
+
 function frameMesh(mesh: SurfaceMesh): void {
   const frame = frameOrbit(mesh.bounds);
   camera.target = frame.target;
@@ -320,12 +325,13 @@ export function ViroMeshView({ mesh, routes = [], draft = [], onPick, hint, objU
   /* eslint-enable react-hooks/immutability */
 
   useEffect(() => {
-    const key = meshFrameKey(mesh);
+    const target = hitMesh && hitMesh.indices.length >= 3 ? hitMesh : mesh;
+    const key = meshFrameKey(target);
     if (camera.framedKey === key) return;
     camera.framedKey = key;
-    frameMesh(mesh);
+    frameMesh(target);
     bumpView();
-  }, [mesh]);
+  }, [mesh, hitMesh]);
 
   useEffect(() => {
     noteScreen("plot: 3d view mounted", textureUri ? "photo" : "plain");
@@ -355,7 +361,8 @@ export function ViroMeshView({ mesh, routes = [], draft = [], onPick, hint, objU
       <Pressable
         style={styles.recenter}
         onPress={() => {
-          frameMesh(mesh);
+          const target = frameTarget();
+          if (target) frameMesh(target);
           bumpView();
         }}
       >

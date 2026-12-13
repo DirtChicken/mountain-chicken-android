@@ -4,8 +4,8 @@ import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, pairCenters, type OdmClient } from "./odm.js";
-import { buildTexturedGlb, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
+import { CLOSE_RANGE_OPTIONS, camerasJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCamera, opensfmCenter, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
+import { buildTexturedGlb, cropToObject, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
 import { unzip } from "./zip.js";
 import { encode } from "jpeg-js";
 import { fitAtlas } from "./texture.js";
@@ -16,12 +16,13 @@ const KEY = "test-key";
 
 test("close-range options ask NodeODM for a high mesh and skip the orthophoto", () => {
   const names = new Map(CLOSE_RANGE_OPTIONS.map((option) => [option.name, option.value]));
-  assert.equal(names.get("feature-quality"), "high");
-  assert.equal(names.get("pc-quality"), "high");
+  assert.equal(names.get("feature-quality"), "ultra");
+  assert.equal(names.get("pc-quality"), "ultra");
   assert.equal(names.get("mesh-octree-depth"), "12");
-  assert.equal(names.get("mesh-size"), "300000");
+  assert.equal(names.get("mesh-size"), "600000");
   assert.equal(names.get("feature-type"), "sift");
   assert.equal(names.get("matcher-neighbors"), "12");
+  assert.equal(names.get("gps-accuracy"), "0.5");
   assert.equal(names.get("use-3dmesh"), "true");
   assert.equal(names.get("texturing-single-material"), "true");
   assert.equal(names.get("texturing-keep-unseen-faces"), "false");
@@ -73,6 +74,12 @@ test("a NodeODM setup failure is handed off again", async () => {
         body: Buffer.from("zz"),
       });
       assert.equal(put.status, 200);
+      const pose = await fetch(`${base}/v1/jobs/${job.id}/photos/${name}/pose`, {
+        method: "PUT",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ fx: 1200, fy: 1200, cx: 960, cy: 540, width: 1920, height: 1080, worldFromCamera: identity() }),
+      });
+      assert.equal(pose.status, 200);
     }
     const started = await fetch(`${base}/v1/jobs/${job.id}/start`, { method: "POST", headers });
     assert.equal(started.status, 202);
@@ -259,6 +266,14 @@ test("gateway requires the app key, resumes a photo, and rejects a skipped chunk
       body: Buffer.from("zz"),
     });
     assert.equal(other.status, 200);
+    const pose2 = await fetch(`${base}/v1/jobs/${job.id}/photos/photo-2.jpg/pose`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ fx: 1, fy: 1, cx: 0, cy: 0, width: 2, height: 2, worldFromCamera: identity() }),
+    });
+    assert.equal(pose2.status, 200);
+    const auth = await fetch(`${base}/v1/auth`, { headers: { authorization: `Bearer ${KEY}` } });
+    assert.equal(auth.status, 200);
     const started = await fetch(`${base}/v1/jobs/${job.id}/start`, { method: "POST", headers: { authorization: `Bearer ${KEY}` } });
     assert.equal(started.status, 202);
     let done = false;
@@ -317,8 +332,64 @@ test("a dense sheet is decimated under the phone triangle cap and the atlas is u
   const built = buildTexturedGlb("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n", fitted.bytes);
   const jsonLength = new DataView(built.glb.buffer, built.glb.byteOffset, built.glb.byteLength).getUint32(12, true);
   const json = new TextDecoder().decode(built.glb.slice(20, 20 + jsonLength));
-  assert.match(json, /KHR_materials_unlit/);
+  assert.doesNotMatch(json, /KHR_materials_unlit/);
+  assert.match(json, /baseColorTexture/);
   assert.equal(built.triangles, 1);
+});
+
+test("obj texture v is flipped into glTF", () => {
+  const mesh = parseObj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.2 0.25\nvt 0.8 0.25\nvt 0.2 0.75\nf 1/1 2/2 3/3\n");
+  assert.equal(mesh.uvs[0], 0.2);
+  assert.equal(mesh.uvs[1], 0.75);
+  assert.equal(mesh.uvs[5], 0.25);
+});
+
+test("decimation does not average UVs across a seam", () => {
+  const positions = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0];
+  const uvs = [0, 0.2, 1, 0.2, 0.4, 0.2, 0.2, 0.8];
+  const faces = [0, 2, 3, 1, 2, 3];
+  const mesh = decimateMesh({ positions, uvs, faces }, 1);
+  const u: number[] = [];
+  for (let i = 0; i < mesh.uvs.length; i += 2) u.push(mesh.uvs[i]);
+  assert.ok(u.some((value) => value < 0.1), u.join(","));
+  assert.ok(u.some((value) => value > 0.9), u.join(","));
+  assert.ok(!u.some((value) => Math.abs(value - 0.5) < 0.05), u.join(","));
+});
+
+test("geo.txt keeps a right-handed ARCore frame", () => {
+  assert.equal(geoHandedness(), 1);
+  const pose: PoseRecord = {
+    name: "photo-1.jpg",
+    fx: 1263.36,
+    fy: 1263.36,
+    cx: 960,
+    cy: 540,
+    width: 1920,
+    height: 1080,
+    worldFromCamera: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1],
+  };
+  const [east, north, altitude] = geoFromArcore([1, 2, 3]);
+  assert.equal(east, 1);
+  assert.equal(north, -3);
+  assert.equal(altitude, 2);
+  assert.match(geoText([pose]), /photo-1\.jpg 1\.0000 -3\.0000 2\.0000/);
+  const camera = opensfmCamera(pose);
+  assert.ok(Math.abs(Number(camera.focal_x) - 1263.36 / 1920) < 1e-6);
+  const models = JSON.parse(camerasJson([pose])) as { all: { focal_x: number } };
+  assert.ok(Math.abs(models.all.focal_x - 0.658) < 1e-3);
+});
+
+test("a crop keeps the rock and drops the far wall and the floor", () => {
+  const positions = [
+    0, 0, 1, 0.2, 0, 1, 0, 0.2, 1.2,
+    3, 0, 1, 3.2, 0, 1, 3, 0.2, 1,
+    0, 0, 0, 0.3, 0, 0, 0, 0.3, 0,
+  ];
+  const uvs = [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+  const faces = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  const cropped = cropToObject({ positions, uvs, faces }, { center: [0, 0, 1], radius: 1.2 });
+  assert.equal(cropped.faces.length / 3, 1);
+  assert.ok(cropped.positions[2] > 0.5);
 });
 
 test("obj triangles survive parsing", () => {

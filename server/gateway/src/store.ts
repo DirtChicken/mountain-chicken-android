@@ -32,6 +32,8 @@ export type JobState = {
   taskId: string | null;
   preset?: "quick" | "high";
   stage?: string;
+  appVersion?: string;
+  bounds?: { center: [number, number, number]; radius: number };
   photos: Record<string, PhotoState>;
   poses: Record<string, PoseRecord>;
   report?: JobReport;

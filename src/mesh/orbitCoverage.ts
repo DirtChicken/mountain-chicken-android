@@ -1,5 +1,8 @@
 import type { Vector3 } from "../domain/types";
 
+/** Marker distance from the rock, in scan metres. The gateway crops to this. */
+export const DOME_RADIUS = 1.15;
+
 export const ORBIT_SECTORS = 12;
 /** Low, mid, high, and over the top. */
 export const ORBIT_BANDS = 4;

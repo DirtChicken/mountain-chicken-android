@@ -5,7 +5,7 @@ import type { Vector3 } from "../domain/types";
 import { coverageAdvice, coverageGrid, type CoverageCell } from "../mesh/coverage";
 import { centroid, coveragePercent, orbitAdvice, orbitCoverage } from "../mesh/orbitCoverage";
 import { FUSION_VOXEL, fuseSample } from "../mesh/fusion";
-import type { ScanPhoto } from "../mesh/photo";
+import { hasCameraPose, type ScanPhoto } from "../mesh/photo";
 import { pointsFromMap } from "../mesh/samples";
 import type { Accum, SampleKind } from "../mesh/types";
 
@@ -184,6 +184,7 @@ function directionDot(a: Vector3, b: Vector3): number {
 }
 
 export function addScanPhoto(photo: ScanPhoto): void {
+  if (detail && (!hasCameraPose(photo.worldFromCamera) || photo.height > photo.width)) return;
   if (paused) return;
   const now = Date.now();
   const place = photoPosition(photo);

@@ -13,30 +13,30 @@ const SHARED_OPTIONS: { name: string; value: string }[] = [
   { name: "skip-report", value: "true" },
   { name: "auto-boundary", value: "true" },
   { name: "pc-filter", value: "2.5" },
-  { name: "gps-accuracy", value: "0.08" },
+  { name: "gps-accuracy", value: "0.5" },
   { name: "optimize-disk-space", value: "true" },
 ];
 
-/** About 8–12 minutes on this PC. Sharper mesh and an 8192 atlas. Depth 12 uses RAM, not the 5 GB GPU. */
+/** Sharper mesh. pc-quality ultra keeps depth maps at the photo size. The crop raises the vertex cap. */
 export const HIGH_OPTIONS: { name: string; value: string }[] = [
-  { name: "feature-quality", value: "high" },
-  { name: "pc-quality", value: "high" },
-  { name: "min-num-features", value: "10000" },
+  { name: "feature-quality", value: "ultra" },
+  { name: "pc-quality", value: "ultra" },
+  { name: "min-num-features", value: "16000" },
   { name: "matcher-neighbors", value: "12" },
   { name: "mesh-octree-depth", value: "12" },
-  { name: "mesh-size", value: "300000" },
+  { name: "mesh-size", value: "600000" },
   { name: "max-concurrency", value: "6" },
   ...SHARED_OPTIONS,
 ];
 
-/** About 4–6 minutes. Medium depth and a smaller mesh. Matching only the 6 nearest photos. */
+/** Faster. pc-quality high, and matching only the 6 nearest photos. */
 export const QUICK_OPTIONS: { name: string; value: string }[] = [
-  { name: "feature-quality", value: "medium" },
-  { name: "pc-quality", value: "medium" },
-  { name: "min-num-features", value: "8000" },
+  { name: "feature-quality", value: "high" },
+  { name: "pc-quality", value: "high" },
+  { name: "min-num-features", value: "12000" },
   { name: "matcher-neighbors", value: "6" },
   { name: "mesh-octree-depth", value: "11" },
-  { name: "mesh-size", value: "120000" },
+  { name: "mesh-size", value: "250000" },
   { name: "max-concurrency", value: "8" },
   ...SHARED_OPTIONS,
 ];
@@ -45,8 +45,13 @@ export const CLOSE_RANGE_OPTIONS = HIGH_OPTIONS;
 
 export type ProcessPreset = "quick" | "high";
 
-export function optionsForPreset(preset: ProcessPreset | undefined): { name: string; value: string }[] {
-  return preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS;
+export function optionsForPreset(preset: ProcessPreset | undefined, hasBoundary = false): { name: string; value: string }[] {
+  const base = (preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS).map((option) =>
+    option.name === "auto-boundary" ? { name: "auto-boundary", value: hasBoundary ? "false" : "true" } : option,
+  );
+  const files = [{ name: "cameras", value: "cameras.json" }];
+  if (hasBoundary) files.push({ name: "boundary", value: "boundary.json" });
+  return [...base, ...files];
 }
 
 export function atlasLimitForPreset(preset: ProcessPreset | undefined): number {
@@ -73,15 +78,93 @@ export type PoseRecord = {
   worldFromCamera: number[];
 };
 
-/** Local meter frame from ARCore, not a GPS fix. Y-up becomes altitude. The phone still aligns the finished mesh. */
+/**
+ * ARCore is right-handed and Y-up. geo.txt is easting, northing, altitude.
+ * easting = x, northing = -z, altitude = y. That map has determinant +1.
+ * Writing x, z, y was a reflection and made bundle adjustment fight the prior.
+ */
+export function geoFromArcore(center: [number, number, number]): [number, number, number] {
+  return [center[0], -center[2], center[1]];
+}
+
+/** Scalar triple product of the ARCore axes after geoFromArcore. +1 keeps the right hand. */
+export function geoHandedness(): number {
+  const x = geoFromArcore([1, 0, 0]);
+  const y = geoFromArcore([0, 1, 0]);
+  const z = geoFromArcore([0, 0, 1]);
+  const cross = [
+    y[1] * z[2] - y[2] * z[1],
+    y[2] * z[0] - y[0] * z[2],
+    y[0] * z[1] - y[1] * z[0],
+  ];
+  return x[0] * cross[0] + x[1] * cross[1] + x[2] * cross[2];
+}
+
+/** Local meter frame from ARCore, not a GPS fix. The phone still aligns the finished mesh. */
 export function geoText(poses: PoseRecord[]): string {
   const lines = ["+proj=tmerc +lat_0=0 +lon_0=0 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs"];
   for (const pose of poses) {
     const center = cameraCenter(pose.worldFromCamera);
     if (!center) continue;
-    lines.push(`${pose.name} ${center[0].toFixed(4)} ${center[2].toFixed(4)} ${center[1].toFixed(4)}`);
+    const [east, north, altitude] = geoFromArcore(center);
+    lines.push(`${pose.name} ${east.toFixed(4)} ${north.toFixed(4)} ${altitude.toFixed(4)}`);
   }
   return lines.join("\n") + "\n";
+}
+
+export type ObjectBounds = { center: [number, number, number]; radius: number };
+
+export function boundsInGeo(bounds: ObjectBounds): ObjectBounds {
+  return { center: geoFromArcore(bounds.center), radius: bounds.radius };
+}
+
+/** OpenSfM brown model. Focal lengths are divided by the longer image side, which is fx/width when the frame is landscape. */
+export function opensfmCamera(pose: PoseRecord): Record<string, number | string> {
+  const max = Math.max(pose.width, pose.height) || 1;
+  return {
+    projection_type: "brown",
+    width: pose.width,
+    height: pose.height,
+    focal_x: pose.fx / max,
+    focal_y: pose.fy / max,
+    c_x: (pose.cx - pose.width / 2) / max,
+    c_y: (pose.cy - pose.height / 2) / max,
+    k1: 0,
+    k2: 0,
+    p1: 0,
+    p2: 0,
+    k3: 0,
+  };
+}
+
+export function camerasJson(poses: PoseRecord[]): string {
+  const models: Record<string, Record<string, number | string>> = {};
+  for (const pose of poses) {
+    if (!(pose.width > 0) || !(pose.height > 0) || !(pose.fx > 0) || !(pose.fy > 0)) continue;
+    models[`${pose.width}x${pose.height}`] = opensfmCamera(pose);
+  }
+  const values = Object.values(models);
+  if (values.length === 1) models.all = values[0];
+  return JSON.stringify(models);
+}
+
+/** A ring around the rock in the same local tmerc frame as geo.txt, written as lon/lat for ODM's boundary. */
+export function boundaryGeoJson(bounds: ObjectBounds): string {
+  const geo = boundsInGeo(bounds);
+  const earth = 6378137;
+  const ring: [number, number][] = [];
+  const steps = 16;
+  for (let i = 0; i <= steps; i++) {
+    const angle = (i / steps) * Math.PI * 2;
+    const east = geo.center[0] + Math.cos(angle) * geo.radius;
+    const north = geo.center[1] + Math.sin(angle) * geo.radius;
+    ring.push([(east / earth) * (180 / Math.PI), (north / earth) * (180 / Math.PI)]);
+  }
+  return JSON.stringify({
+    type: "Feature",
+    properties: { radius: geo.radius },
+    geometry: { type: "Polygon", coordinates: [ring] },
+  });
 }
 
 export function cameraCenter(matrix: number[]): [number, number, number] | null {

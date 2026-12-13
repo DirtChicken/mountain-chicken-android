@@ -48,6 +48,15 @@ using ConfigCreate = void (*)(const ArSession*, void**);
 using ConfigDestroy = void (*)(void*);
 using SessionGetConfig = void (*)(const ArSession*, void*);
 using ConfigGetDepth = void (*)(const ArSession*, const void*, int*);
+using CameraConfigListCreate = void (*)(const ArSession*, void**);
+using CameraConfigListDestroy = void (*)(void*);
+using CameraConfigListSize = void (*)(const ArSession*, const void*, int32_t*);
+using CameraConfigListItem = void (*)(const ArSession*, const void*, int32_t, void*);
+using CameraConfigCreate = void (*)(const ArSession*, void**);
+using CameraConfigDestroy = void (*)(void*);
+using CameraConfigImage = void (*)(const ArSession*, const void*, int32_t*, int32_t*);
+using SessionGetCameraConfigs = void (*)(const ArSession*, void*);
+using SessionSetCameraConfig = int (*)(ArSession*, const void*);
 
 struct Api {
   AcquireImage rawDepth = nullptr;
@@ -76,6 +85,15 @@ struct Api {
   ConfigDestroy configDestroy = nullptr;
   SessionGetConfig sessionGetConfig = nullptr;
   ConfigGetDepth configGetDepth = nullptr;
+  CameraConfigListCreate listCreate = nullptr;
+  CameraConfigListDestroy listDestroy = nullptr;
+  CameraConfigListSize listSize = nullptr;
+  CameraConfigListItem listItem = nullptr;
+  CameraConfigCreate cameraConfigCreate = nullptr;
+  CameraConfigDestroy cameraConfigDestroy = nullptr;
+  CameraConfigImage cameraConfigImage = nullptr;
+  SessionGetCameraConfigs getCameraConfigs = nullptr;
+  SessionSetCameraConfig setCameraConfig = nullptr;
   AcquireImage cameraImage = nullptr;
   bool ready = false;
 };
@@ -114,6 +132,15 @@ Api& api() {
     out.sessionGetConfig = reinterpret_cast<SessionGetConfig>(load("ArSession_getConfig"));
     out.configGetDepth = reinterpret_cast<ConfigGetDepth>(load("ArConfig_getDepthMode"));
     out.cameraImage = reinterpret_cast<AcquireImage>(load("ArFrame_acquireCameraImage"));
+    out.listCreate = reinterpret_cast<CameraConfigListCreate>(load("ArCameraConfigList_create"));
+    out.listDestroy = reinterpret_cast<CameraConfigListDestroy>(load("ArCameraConfigList_destroy"));
+    out.listSize = reinterpret_cast<CameraConfigListSize>(load("ArCameraConfigList_getSize"));
+    out.listItem = reinterpret_cast<CameraConfigListItem>(load("ArCameraConfigList_getItem"));
+    out.cameraConfigCreate = reinterpret_cast<CameraConfigCreate>(load("ArCameraConfig_create"));
+    out.cameraConfigDestroy = reinterpret_cast<CameraConfigDestroy>(load("ArCameraConfig_destroy"));
+    out.cameraConfigImage = reinterpret_cast<CameraConfigImage>(load("ArCameraConfig_getImageDimensions"));
+    out.getCameraConfigs = reinterpret_cast<SessionGetCameraConfigs>(load("ArSession_getSupportedCameraConfigs"));
+    out.setCameraConfig = reinterpret_cast<SessionSetCameraConfig>(load("ArSession_setCameraConfig"));
     out.ready = out.smoothDepth && out.width && out.height && out.rowStride && out.pixelStride && out.planeData &&
                 out.release && out.acquireCamera && out.releaseCamera && out.cameraPose && out.cameraIntrinsics &&
                 out.createIntrinsics && out.destroyIntrinsics && out.focal && out.principal && out.dimensions &&
@@ -140,6 +167,9 @@ std::string detail;
 std::vector<uint8_t> jpegBytes;
 float colorMeta[22] = {};
 int64_t lastTimestamp = 0;
+ArSession* configuredSession = nullptr;
+int configuredWidth = 0;
+int configuredHeight = 0;
 int sessionOffset = -1;
 int rendererKind = -1;
 
@@ -237,6 +267,56 @@ const char* depthModeName(int mode) {
     case 2: return "raw-only";
     default: return "unknown";
   }
+}
+
+std::string chooseLargestCpuImage(const Api& symbols, ArSession* session) {
+  if (configuredSession == session && configuredWidth > 0) {
+    return " cpu=" + std::to_string(configuredWidth) + "x" + std::to_string(configuredHeight);
+  }
+  configuredSession = session;
+  if (!symbols.listCreate || !symbols.listDestroy || !symbols.listSize || !symbols.listItem || !symbols.cameraConfigCreate ||
+      !symbols.cameraConfigDestroy || !symbols.cameraConfigImage || !symbols.getCameraConfigs || !symbols.setCameraConfig) {
+    return " cpu=session-default";
+  }
+  void* list = nullptr;
+  symbols.listCreate(session, &list);
+  if (!list) return " cpu=session-default";
+  symbols.getCameraConfigs(session, list);
+  int32_t size = 0;
+  symbols.listSize(session, list, &size);
+  void* config = nullptr;
+  symbols.cameraConfigCreate(session, &config);
+  int bestArea = 0;
+  int bestIndex = -1;
+  int bestW = 0;
+  int bestH = 0;
+  if (config) {
+    for (int32_t index = 0; index < size; index++) {
+      symbols.listItem(session, list, index, config);
+      int32_t width = 0;
+      int32_t height = 0;
+      symbols.cameraConfigImage(session, config, &width, &height);
+      const int area = width * height;
+      if (area > bestArea) {
+        bestArea = area;
+        bestIndex = index;
+        bestW = width;
+        bestH = height;
+      }
+    }
+    if (bestIndex >= 0) {
+      symbols.listItem(session, list, bestIndex, config);
+      const int status = symbols.setCameraConfig(session, config);
+      if (status == 0) {
+        configuredWidth = bestW;
+        configuredHeight = bestH;
+      }
+    }
+    symbols.cameraConfigDestroy(config);
+  }
+  symbols.listDestroy(list);
+  if (configuredWidth > 0) return " cpu=" + std::to_string(configuredWidth) + "x" + std::to_string(configuredHeight);
+  return " cpu=session-default";
 }
 
 int readDepthMode(const Api& symbols, ArSession* session) {
@@ -463,7 +543,7 @@ Java_expo_modules_rockvision_DepthNative_read(JNIEnv* env, jclass, jlong nativeR
   if (symbols.timestamp) symbols.timestamp(found.session, found.frame, &timestamp);
   const int mode = readDepthMode(symbols, found.session);
   std::ostringstream note;
-  note << "frame ts=" << timestamp << " depthMode=" << depthModeName(mode);
+  note << "frame ts=" << timestamp << " depthMode=" << depthModeName(mode) << chooseLargestCpuImage(symbols, found.session);
   if (found.offset != 0x140) note << " sessionOffset=" << found.offset;
   if (timestamp == 0) {
     detail = "null frame timestamp: Viro has a frame object but session.update has not filled it yet. " + note.str();

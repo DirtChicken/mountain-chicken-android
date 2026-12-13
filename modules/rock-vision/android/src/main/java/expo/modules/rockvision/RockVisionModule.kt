@@ -132,7 +132,7 @@ class RockVisionModule : Module() {
               "error" to "Health OK (${health.body.take(160)}). Add the app key before uploading.",
             )
           }
-          val authed = http("GET", "$base/v1/jobs/00000000-0000-0000-0000-000000000000", appKey.trim())
+          val authed = http("GET", "$base/v1/auth", appKey.trim())
           if (authed.code == 401) {
             return@withContext mapOf(
               "ok" to false,

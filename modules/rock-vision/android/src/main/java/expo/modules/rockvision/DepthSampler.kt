@@ -2,17 +2,43 @@ package expo.modules.rockvision
 
 import android.app.Activity
 import android.graphics.Bitmap
+import android.media.ExifInterface
 import android.opengl.GLSurfaceView
 import android.util.Base64
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Sensor frames are landscape. The tag tells ODM which way is up without moving the pixels the intrinsics describe. */
+private fun stampOrientation(jpegBase64: String, activity: Activity): String {
+  val rotation = activity.display?.rotation ?: Surface.ROTATION_0
+  val orientation = when (rotation) {
+    Surface.ROTATION_90 -> ExifInterface.ORIENTATION_NORMAL
+    Surface.ROTATION_180 -> ExifInterface.ORIENTATION_ROTATE_270
+    Surface.ROTATION_270 -> ExifInterface.ORIENTATION_ROTATE_180
+    else -> ExifInterface.ORIENTATION_ROTATE_90
+  }
+  val file = File.createTempFile("mc-frame", ".jpg", activity.cacheDir)
+  return try {
+    file.writeBytes(Base64.decode(jpegBase64, Base64.DEFAULT))
+    val exif = ExifInterface(file.absolutePath)
+    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+    exif.saveAttributes()
+    Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+  } catch (_: Exception) {
+    jpegBase64
+  } finally {
+    file.delete()
+  }
+}
 
 object DepthSampler {
   private val gate = Any()
@@ -23,8 +49,12 @@ object DepthSampler {
 
   fun captureColor(activity: Activity): Map<String, Any> {
     val native = readOnCameraThread(activity, wantColor = true)
-    if (native != null && native["jpegBase64"] is String) return native
-    return readFrame(activity, wantColor = true)
+    val frame = if (native != null && native["jpegBase64"] is String) native else readFrame(activity, wantColor = true)
+    val jpeg = frame["jpegBase64"] as? String ?: return frame
+    val width = (frame["width"] as? Number)?.toInt() ?: return frame
+    val height = (frame["height"] as? Number)?.toInt() ?: return frame
+    if (width < height) return frame
+    return frame + mapOf("jpegBase64" to stampOrientation(jpeg, activity))
   }
 
   fun sample(activity: Activity): Map<String, Any> {

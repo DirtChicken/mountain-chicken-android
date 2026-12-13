@@ -25,6 +25,7 @@ import { depthSourceLabel, noteMeshBuild } from "../device/meshBuild";
 import { medianSpacing } from "../mesh/faceGrid";
 import { spillFusionCheckpoint } from "../storage/fusionCheckpoint";
 import { clearUploadLine, saveDetailPhotos } from "../detail/job";
+import { DOME_RADIUS } from "../mesh/orbitCoverage";
 import { detailSaveChoice, MIN_DETAIL_PHOTOS, RECOMMENDED_DETAIL_PHOTOS } from "../detail/policy";
 import type { CoverageCell } from "../mesh/coverage";
 import { colors, space } from "../theme/theme";
@@ -199,7 +200,11 @@ export default function ScanScreen() {
         const meshUrl = useLibrary.getState().scans.find((item) => item.id === id)?.meshUrl;
         if ((upload === "upload" || upload === "warn-upload") && meshUrl) {
           setSavePhase(`Queueing ${photos.length} photos for the PC…`);
-          await saveDetailPhotos(meshUrl, photos);
+          const snap = getCaptureSnapshot();
+          const bounds = snap.domeCenter
+            ? { center: [snap.domeCenter.x, snap.domeCenter.y, snap.domeCenter.z] as [number, number, number], radius: DOME_RADIUS }
+            : null;
+          await saveDetailPhotos(meshUrl, photos, bounds);
           setSaving(false);
           setSavePhase(null);
           router.replace(`/rock/${id}`);

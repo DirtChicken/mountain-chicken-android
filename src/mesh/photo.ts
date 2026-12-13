@@ -19,6 +19,11 @@ export type ScanPhoto = {
   jpegBase64: string;
 };
 
+/** A detail photo is usable only with ARCore's 16-number camera matrix. */
+export function hasCameraPose(matrix: number[] | undefined): boolean {
+  return Array.isArray(matrix) && matrix.length === 16 && matrix.every((value) => Number.isFinite(value));
+}
+
 export type RgbaImage = {
   width: number;
   height: number;

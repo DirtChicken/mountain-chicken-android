@@ -37,7 +37,8 @@ export function parseObj(text: string): ObjMesh {
         if (!position) return -1;
         const index = outPositions.length / 3;
         outPositions.push(position[0], position[1], position[2]);
-        outUvs.push(uv?.[0] ?? 0, uv?.[1] ?? 0);
+        // OBJ v is bottom-up. glTF TEXCOORD_0 is top-down.
+        outUvs.push(uv?.[0] ?? 0, 1 - (uv?.[1] ?? 0));
         weld.set(key, index);
         return index;
       });
@@ -55,7 +56,7 @@ export function decimateMesh(mesh: ObjMesh, maxTriangles = MAX_TRIANGLES): ObjMe
   if (mesh.faces.length / 3 <= maxTriangles) return mesh;
   let cell = initialCell(mesh, maxTriangles);
   let next = cluster(mesh, cell);
-  for (let attempt = 0; attempt < 6 && next.faces.length / 3 > maxTriangles; attempt++) {
+  for (let attempt = 0; attempt < 10 && next.faces.length / 3 > maxTriangles; attempt++) {
     cell *= 1.6;
     next = cluster(mesh, cell);
   }
@@ -95,7 +96,9 @@ function cluster(mesh: ObjMesh, cell: number): ObjMesh {
     const x = mesh.positions[i * 3];
     const y = mesh.positions[i * 3 + 1];
     const z = mesh.positions[i * 3 + 2];
-    const key = `${Math.floor((x - min[0]) / step)},${Math.floor((y - min[1]) / step)},${Math.floor((z - min[2]) / step)}`;
+    const u = mesh.uvs[i * 2] ?? 0;
+    const v = mesh.uvs[i * 2 + 1] ?? 0;
+    const key = `${Math.floor((x - min[0]) / step)},${Math.floor((y - min[1]) / step)},${Math.floor((z - min[2]) / step)},${Math.round(u * 4)},${Math.round(v * 4)}`;
     let id = groups.get(key);
     if (id == null) {
       id = weights.length;
@@ -126,6 +129,69 @@ function cluster(mesh: ObjMesh, cell: number): ObjMesh {
     const b = remap[mesh.faces[i + 1]];
     const c = remap[mesh.faces[i + 2]];
     if (a !== b && b !== c && a !== c) faces.push(a, b, c);
+  }
+  return { positions, uvs, faces };
+}
+
+export type CropBounds = { center: [number, number, number]; radius: number };
+
+/**
+ * Keep the rock and a thin slab under it. OBJ from the geo model is easting, northing, altitude.
+ * Far walls fall outside the cylinder. Ground well below the rock's own base is dropped.
+ */
+export function cropToObject(mesh: ObjMesh, bounds: CropBounds): ObjMesh {
+  const [cx, cy, cz] = bounds.center;
+  const radius = bounds.radius;
+  if (!(radius > 0)) return mesh;
+  const count = mesh.positions.length / 3;
+  const inside: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const dx = mesh.positions[i * 3] - cx;
+    const dy = mesh.positions[i * 3 + 1] - cy;
+    if (dx * dx + dy * dy <= radius * radius) inside.push(mesh.positions[i * 3 + 2]);
+  }
+  if (inside.length < 3) return mesh;
+  inside.sort((a, b) => a - b);
+  const lowest = inside[0];
+  const aboveFloor = inside.find((value) => value > lowest + 0.08);
+  const base = aboveFloor ?? inside[Math.min(inside.length - 1, Math.floor(inside.length * 0.2))];
+  const floor = base - 0.04;
+  const ceiling = cz + radius;
+  const kept: number[] = [];
+  for (let i = 0; i < mesh.faces.length; i += 3) {
+    const ids = [mesh.faces[i], mesh.faces[i + 1], mesh.faces[i + 2]];
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    for (const id of ids) {
+      x += mesh.positions[id * 3];
+      y += mesh.positions[id * 3 + 1];
+      z += mesh.positions[id * 3 + 2];
+    }
+    x /= 3;
+    y /= 3;
+    z /= 3;
+    const horizontal = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+    if (horizontal <= radius * radius && z >= floor && z <= ceiling) kept.push(ids[0], ids[1], ids[2]);
+  }
+  if (kept.length < 3) return mesh;
+  return compactMesh({ positions: mesh.positions, uvs: mesh.uvs, faces: kept });
+}
+
+function compactMesh(mesh: ObjMesh): ObjMesh {
+  const map = new Map<number, number>();
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const faces: number[] = [];
+  for (const index of mesh.faces) {
+    let next = map.get(index);
+    if (next == null) {
+      next = map.size;
+      map.set(index, next);
+      positions.push(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2]);
+      uvs.push(mesh.uvs[index * 2] ?? 0, mesh.uvs[index * 2 + 1] ?? 0);
+    }
+    faces.push(next);
   }
   return { positions, uvs, faces };
 }
@@ -223,10 +289,8 @@ export function meshToGlb(parts: MeshPart[], jpeg: Uint8Array | null): Uint8Arra
     scenes: [{ nodes: [0] }],
     nodes: [{ mesh: 0 }],
     meshes: [{ primitives }],
-    extensionsUsed: jpeg ? ["KHR_materials_unlit"] : [],
     materials: [jpeg ? {
       pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: 1 },
-      extensions: { KHR_materials_unlit: {} },
     } : { pbrMetallicRoughness: { baseColorFactor: [0.72, 0.62, 0.45, 1], metallicFactor: 0, roughnessFactor: 1 } }],
     textures: jpeg ? [{ source: 0 }] : [],
     images: jpeg && imageView >= 0 ? [{ mimeType: "image/jpeg", bufferView: imageView }] : [],
@@ -263,8 +327,10 @@ export type GlbBuild = {
   textureBytes: number;
 };
 
-export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxVertices = MAX_VERTICES, maxAtlas = 8192): GlbBuild {
-  const mesh = decimateMesh(parseObj(objText));
+export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxVertices = MAX_VERTICES, maxAtlas = 8192, bounds?: CropBounds | null): GlbBuild {
+  const parsed = parseObj(objText);
+  const cropped = bounds ? cropToObject(parsed, bounds) : parsed;
+  const mesh = decimateMesh(cropped);
   const atlas = image && image.length ? atlasFromImage(image, maxAtlas) : null;
   const parts = splitMesh(mesh, maxVertices);
   return {

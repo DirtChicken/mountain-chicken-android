@@ -1,6 +1,7 @@
+import Constants from "expo-constants";
 import { fromBase64 } from "../codec/base64";
 import { notifyReady } from "../device/readyNotice";
-import type { ScanPhoto } from "../mesh/photo";
+import { hasCameraPose, type ScanPhoto } from "../mesh/photo";
 import { formatUploadStatus, MIN_DETAIL_PHOTOS, type UploadPhase } from "./policy";
 import { probeGateway, normalizeGatewayUrl } from "./reach";
 import { similarityFromPairs, transformGlb, type AlignmentPair } from "./similarity";
@@ -49,6 +50,7 @@ export type DetailJobFile = {
   taskId?: string | null;
   stage?: string;
   preset?: "quick" | "high";
+  bounds?: { center: [number, number, number]; radius: number } | null;
   gateway?: string;
   /** Set by Retry upload so a failed NodeODM task is handed off again. */
   restart?: boolean;
@@ -74,12 +76,16 @@ type RemoteJob = {
   };
 };
 
-export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Promise<void> {
+export async function saveDetailPhotos(
+  meshUrl: string,
+  photos: ScanPhoto[],
+  bounds?: { center: [number, number, number]; radius: number } | null,
+): Promise<void> {
   const { Directory, File } = await import("expo-file-system");
   const folder = new File(meshUrl).parentDirectory;
   const dir = new Directory(folder, "detail");
   dir.create({ intermediates: true, idempotent: true });
-  const kept = photos.slice(0, 300);
+  const kept = photos.filter((photo) => hasCameraPose(photo.worldFromCamera) && photo.height <= photo.width).slice(0, 300);
   const names: string[] = [];
   for (let index = 0; index < kept.length; index++) {
     const name = `photo-${String(index + 1).padStart(4, "0")}.jpg`;
@@ -102,7 +108,7 @@ export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Pr
     cy: photo.cy,
     width: photo.width,
     height: photo.height,
-    worldFromCamera: photo.worldFromCamera ?? [],
+    worldFromCamera: photo.worldFromCamera,
   }));
   const poseFile = new File(dir, "poses.json");
   if (!poseFile.exists) poseFile.create();
@@ -117,7 +123,8 @@ export async function saveDetailPhotos(meshUrl: string, photos: ScanPhoto[]): Pr
     total: names.length,
     progress: 0,
     gateway: "",
-    message: `${names.length} photos are saved on the phone. Upload starts now.`,
+    bounds: bounds ?? null,
+    message: `${names.length} posed photos are saved on the phone. Tap Process on PC.`,
   });
 }
 
@@ -162,9 +169,19 @@ async function work(meshUrl: string): Promise<void> {
     });
     return;
   }
-  const headers = { authorization: `Bearer ${settings.appKey}` };
+  const appVersion = Constants.expoConfig?.version ?? "2.3.1";
+  const headers = { authorization: `Bearer ${settings.appKey}`, "x-mc-version": appVersion };
   try {
     let jobId = job.jobId;
+    let remote: RemoteJob | null = null;
+    if (jobId) {
+      try {
+        remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
+      } catch {
+        remote = null;
+      }
+    }
+    const alreadyGoing = remote != null && (remote.status === "running" || remote.status === "queued" || remote.status === "complete");
     if (!jobId) {
       const created = await request(`${base}/v1/jobs`, { method: "POST", headers });
       jobId = (created as { id: string }).id;
@@ -178,38 +195,56 @@ async function work(meshUrl: string): Promise<void> {
         message: "Uploading photos.",
       });
     }
-    const { File } = await import("expo-file-system");
-    const dir = new File(new File(meshUrl).parentDirectory, "detail");
-    const poses = JSON.parse(await new File(dir, "poses.json").text()) as { name: string; worldFromCamera: number[] }[];
-    for (const name of job.names) {
-      const bytes = new Uint8Array(await new File(dir, name).bytes());
-      await uploadPhoto(base, headers, jobId, name, bytes);
-      const pose = poses.find((item) => item.name === name);
-      if (pose) {
-        await request(`${base}/v1/jobs/${jobId}/photos/${encodeURIComponent(name)}/pose`, {
-          method: "PUT",
-          headers: { ...headers, "content-type": "application/json" },
-          body: JSON.stringify(pose),
+    if (!alreadyGoing) {
+      const { File } = await import("expo-file-system");
+      const dir = new File(new File(meshUrl).parentDirectory, "detail");
+      const poses = JSON.parse(await new File(dir, "poses.json").text()) as { name: string; worldFromCamera?: number[] }[];
+      const usable = job.names.filter((name) => hasCameraPose(poses.find((item) => item.name === name)?.worldFromCamera));
+      let done = 0;
+      for (const name of usable) {
+        const pose = poses.find((item) => item.name === name);
+        try {
+          const bytes = new Uint8Array(await new File(dir, name).bytes());
+          await uploadPhoto(base, headers, jobId, name, bytes);
+          await request(`${base}/v1/jobs/${jobId}/photos/${encodeURIComponent(name)}/pose`, {
+            method: "PUT",
+            headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify(pose),
+          });
+        } catch (error) {
+          const text = error instanceof Error ? error.message : "Pose was rejected";
+          await publish(meshUrl, {
+            jobId,
+            message: `Skipped ${name}: ${text}`,
+            gateway: `Skipped ${name}. The rest of the scan still uploads.`,
+          });
+          continue;
+        }
+        done += 1;
+        await publish(meshUrl, {
+          jobId,
+          phase: "uploading",
+          status: "queued",
+          uploaded: done,
+          total: usable.length,
+          progress: Math.round((done / Math.max(1, usable.length)) * 40),
+          gateway: `Uploaded ${done} of ${usable.length}.`,
+          message: `Uploading ${done} of ${usable.length} photos.`,
         });
       }
-      const done = job.names.indexOf(name) + 1;
-      await publish(meshUrl, {
-        jobId,
-        phase: "uploading",
-        status: "queued",
-        uploaded: done,
-        total: job.names.length,
-        progress: Math.round((done / job.names.length) * 40),
-        gateway: `Uploaded ${done} of ${job.names.length}.`,
-        message: `Uploading ${done} of ${job.names.length} photos.`,
-      });
     }
-    const remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
+    if (!remote || remote.status === "collecting") {
+      remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
+    }
     const restartFailed = remote.status === "failed" && job.restart;
-    const shouldStart = !remote.status || remote.status === "collecting" || restartFailed;
+    const shouldStart = !alreadyGoing && (!remote.status || remote.status === "collecting" || restartFailed);
     if (shouldStart) {
       const preset = job.preset === "quick" ? "quick" : "high";
-      const started = await request(`${base}/v1/jobs/${jobId}/start?preset=${preset}`, { method: "POST", headers }) as RemoteJob;
+      const started = await request(`${base}/v1/jobs/${jobId}/start?preset=${preset}`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ preset, appVersion, bounds: job.bounds ?? null }),
+      }) as RemoteJob;
       await publish(meshUrl, {
         jobId,
         taskId: started?.taskId ?? null,
@@ -270,6 +305,7 @@ async function work(meshUrl: string): Promise<void> {
     const downloaded = new Uint8Array(await model.arrayBuffer());
     const linedUp = Boolean(similarity && similarity.scale >= 0.2 && similarity.scale <= 5);
     const glb = linedUp && similarity ? transformGlb(downloaded, similarity) : downloaded;
+    const { File } = await import("expo-file-system");
     const detail = new File(new File(meshUrl).parentDirectory, "mesh-detail.glb");
     if (!detail.exists) detail.create();
     await detail.write(glb);
@@ -288,6 +324,15 @@ async function work(meshUrl: string): Promise<void> {
     });
   } catch (error) {
     const text = error instanceof Error ? error.message : "The PC could not be reached";
+    if (/at least two/i.test(text)) {
+      await publish(meshUrl, {
+        phase: "failed",
+        status: "failed",
+        gateway: text,
+        message: text,
+      });
+      return;
+    }
     await publish(meshUrl, {
       phase: "waiting",
       status: "waiting",

@@ -13,7 +13,8 @@ import {
 import { bestHit, hitPosition, sampleKind } from "./hits";
 import { scanStage } from "./scanStage";
 import { addScanPhoto, DETAIL_PHOTO_CAP, DETAIL_SHOT_GAP_MS, getCaptureSnapshot, isDetailMode, noteCameraOrigin, noteCaptureWarning, noteSample, noteTracking, noteWorldMesh } from "../state/scanCapture";
-import { domeMarkers, type DomeMarker } from "../mesh/orbitCoverage";
+import { DOME_RADIUS, domeMarkers, type DomeMarker } from "../mesh/orbitCoverage";
+import { hasCameraPose } from "../mesh/photo";
 import { captureArColor, describeNative } from "rock-vision";
 import { captureDisplayColor } from "../vision/frames";
 import { pullMeasuredDepth } from "../vision/depth";
@@ -87,7 +88,7 @@ function ScanScene(props?: SceneProps) {
         setDome([]);
         return;
       }
-      setDome(domeMarkers(snap.domeCenter, snap.orbit, 1.15));
+      setDome(domeMarkers(snap.domeCenter, snap.orbit, DOME_RADIUS));
     }, 500);
 
     return () => {
@@ -178,8 +179,32 @@ async function capturePhoto(
       captureDisplayColor(),
       navigator?.captureVPSQueryFrame?.(960).catch(() => undefined),
     ]);
+    if (isDetailMode()) {
+      if (
+        arColor.success &&
+        arColor.jpegBase64 &&
+        arColor.width &&
+        arColor.height &&
+        arColor.width >= arColor.height &&
+        arColor.fx &&
+        arColor.fy &&
+        hasCameraPose(arColor.worldFromCamera)
+      ) {
+        if (!(await sharpEnough(arColor.jpegBase64))) return;
+        addScanPhoto({
+          width: arColor.width,
+          height: arColor.height,
+          fx: arColor.fx,
+          fy: arColor.fy,
+          cx: arColor.cx ?? arColor.width / 2,
+          cy: arColor.cy ?? arColor.height / 2,
+          worldFromCamera: arColor.worldFromCamera,
+          jpegBase64: arColor.jpegBase64,
+        });
+      }
+      return;
+    }
     if (arColor.success && arColor.jpegBase64 && arColor.width && arColor.height && arColor.fx && arColor.fy && arColor.worldFromCamera) {
-      if (isDetailMode() && !(await sharpEnough(arColor.jpegBase64))) return;
       addScanPhoto({
         width: arColor.width,
         height: arColor.height,

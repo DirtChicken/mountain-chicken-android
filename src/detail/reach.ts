@@ -41,7 +41,7 @@ export async function probeGateway(rawUrl: string, appKey: string): Promise<Gate
     if (!appKey.trim()) {
       return { ok: true, status: health.status, cleartextBlocked: false, error: `Health OK (${body}). Add the app key before uploading. ${path}`.trim(), path };
     }
-    const authed = await fetch(`${url}/v1/jobs/00000000-0000-0000-0000-000000000000`, {
+    const authed = await fetch(`${url}/v1/auth`, {
       headers: { authorization: `Bearer ${appKey.trim()}` },
       signal: AbortSignal.timeout(6000),
     });
