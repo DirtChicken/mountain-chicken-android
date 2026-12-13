@@ -4,7 +4,7 @@ import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, camerasJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCamera, opensfmCenter, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb, cropToObject, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
 import { unzip } from "./zip.js";
 import { encode } from "jpeg-js";
@@ -373,10 +373,15 @@ test("geo.txt keeps a right-handed ARCore frame", () => {
   assert.equal(north, -3);
   assert.equal(altitude, 2);
   assert.match(geoText([pose]), /photo-1\.jpg 1\.0000 -3\.0000 2\.0000/);
-  const camera = opensfmCamera(pose);
-  assert.ok(Math.abs(Number(camera.focal_x) - 1263.36 / 1920) < 1e-6);
-  const models = JSON.parse(camerasJson([pose])) as { all: { focal_x: number } };
-  assert.ok(Math.abs(models.all.focal_x - 0.658) < 1e-3);
+});
+
+test("NodeODM options never carry JSON or a quote", () => {
+  for (const options of [optionsForPreset("high"), optionsForPreset("high", true), optionsForPreset("quick"), optionsForPreset("quick", true)]) {
+    assert.equal(options.some((option) => option.name === "cameras" || option.name === "boundary"), false);
+    for (const option of options) assert.doesNotMatch(option.value, /["{}]/, option.name);
+  }
+  assert.equal(optionsForPreset("high").find((option) => option.name === "auto-boundary")?.value, "true");
+  assert.equal(optionsForPreset("high", true).find((option) => option.name === "auto-boundary")?.value, "false");
 });
 
 test("a crop keeps the rock and drops the far wall and the floor", () => {
@@ -389,11 +394,16 @@ test("a crop keeps the rock and drops the far wall and the floor", () => {
   const faces = [0, 1, 2, 3, 4, 5, 6, 7, 8];
   const cropped = cropToObject({ positions, uvs, faces }, { center: [0, 0, 1], radius: 1.2 });
   assert.equal(cropped.faces.length / 3, 1);
+  assert.equal(cropped.positions.length / 3, 3);
+  assert.equal(cropped.uvs.length / 2, 3);
+  assert.deepEqual(cropped.uvs, [0, 0, 1, 0, 0, 1]);
+  assert.ok(cropped.positions.every((value, index) => index % 3 !== 0 || Math.abs(value) < 1.2));
   assert.ok(cropped.positions[2] > 0.5);
 });
 
-test("cameras and boundary are inline JSON, not uploaded filenames", async () => {
+test("a failed job can be reprocessed without a JSON option", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mc-gateway-inline-"));
+  const store = new JobStore(dir);
   let files: { name: string }[] = [];
   let taskOptions: { name: string; value: string }[] = [];
   const odm: OdmClient = {
@@ -409,7 +419,7 @@ test("cameras and boundary are inline JSON, not uploaded filenames", async () =>
       { name: "odm_texturing/atlas.jpg", data: tinyJpeg() },
     ]),
   };
-  const gateway = createGateway({ key: KEY, store: new JobStore(dir), odm, setupRetryMs: [] });
+  const gateway = createGateway({ key: KEY, store, odm, setupRetryMs: [] });
   const port = await gateway.listen(0);
   const headers = { authorization: `Bearer ${KEY}`, "content-type": "application/json" };
   try {
@@ -427,6 +437,12 @@ test("cameras and boundary are inline JSON, not uploaded filenames", async () =>
         body: JSON.stringify({ fx: 1263, fy: 1263, cx: 960, cy: 540, width: 1920, height: 1080, worldFromCamera: identity() }),
       });
     }
+    const failed = store.read(job.id);
+    assert.ok(failed);
+    failed.status = "failed";
+    failed.message = "Processing failed (2)";
+    failed.taskId = "old-task";
+    store.write(failed);
     const started = await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}/reprocess`, {
       method: "POST",
       headers,
@@ -434,18 +450,8 @@ test("cameras and boundary are inline JSON, not uploaded filenames", async () =>
     });
     assert.equal(started.status, 202);
     for (let i = 0; i < 30 && taskOptions.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    const cameras = taskOptions.find((option) => option.name === "cameras");
-    const boundary = taskOptions.find((option) => option.name === "boundary");
-    assert.ok(cameras);
-    assert.ok(boundary);
-    assert.notEqual(cameras.value, "cameras.json");
-    assert.notEqual(boundary.value, "boundary.json");
-    const model = JSON.parse(cameras.value) as { all: { focal_x: number; projection_type: string } };
-    assert.equal(model.all.projection_type, "brown");
-    assert.ok(model.all.focal_x > 0.6 && model.all.focal_x < 0.7);
-    const ring = JSON.parse(boundary.value) as { type: string; geometry: { type: string } };
-    assert.equal(ring.type, "Feature");
-    assert.equal(ring.geometry.type, "Polygon");
+    assert.equal(taskOptions.some((option) => option.name === "cameras" || option.name === "boundary"), false);
+    for (const option of taskOptions) assert.doesNotMatch(option.value, /["{}]/, `${option.name}=${option.value}`);
     assert.equal(taskOptions.find((option) => option.name === "auto-boundary")?.value, "false");
     assert.deepEqual(files.map((file) => file.name).sort(), ["geo.txt", "photo-1.jpg", "photo-2.jpg", "poses.json"]);
   } finally {

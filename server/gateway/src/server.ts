@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, boundaryGeoJson, boundsInGeo, camerasJson, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -197,6 +197,10 @@ async function beginProcessing(options: GatewayOptions, state: JobState, request
     send(response, 202, state);
     return;
   }
+  if (state.status === "failed" || state.status === "complete") {
+    state.taskId = null;
+    state.progress = 0;
+  }
   const raw = await readBody(request);
   let extra: { appVersion?: string; preset?: string; bounds?: { center?: number[]; radius?: number } } = {};
   if (raw.length) {
@@ -311,10 +315,7 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   const poses = names.map((name) => job.poses[name]).filter((pose): pose is PoseRecord => Boolean(pose));
   files.push({ name: "poses.json", bytes: Buffer.from(JSON.stringify(poses)) });
   if (poses.length) files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
-  const taskOptions = optionsForPreset(job.preset, {
-    cameras: poses.length ? camerasJson(poses) : undefined,
-    boundary: job.bounds ? boundaryGeoJson(job.bounds) : undefined,
-  });
+  const taskOptions = optionsForPreset(job.preset, Boolean(job.bounds));
   const started = Date.now();
   job.report = { options: taskOptions, startedAt: new Date(started).toISOString() };
   const retryMs = options.setupRetryMs ?? [3000, 8000];

@@ -45,19 +45,15 @@ export const CLOSE_RANGE_OPTIONS = HIGH_OPTIONS;
 
 export type ProcessPreset = "quick" | "high";
 
-/** NodeODM's cameras and boundary options are domain json: the value is the JSON text, not a filename. */
-export function optionsForPreset(
-  preset: ProcessPreset | undefined,
-  inline?: { cameras?: string; boundary?: string },
-): { name: string; value: string }[] {
-  const hasBoundary = Boolean(inline?.boundary);
-  const base = (preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS).map((option) =>
-    option.name === "auto-boundary" ? { name: "auto-boundary", value: hasBoundary ? "false" : "true" } : option,
+/**
+ * NodeODM 3.6.2 strips every `"` from option values before it builds the command,
+ * so a JSON option is destroyed and a filename is rejected. Do not send cameras or boundary.
+ * When the phone sent a dome, turn auto-boundary off and crop the mesh in the gateway.
+ */
+export function optionsForPreset(preset: ProcessPreset | undefined, hasBounds = false): { name: string; value: string }[] {
+  return (preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS).map((option) =>
+    option.name === "auto-boundary" ? { name: "auto-boundary", value: hasBounds ? "false" : "true" } : option,
   );
-  const extra: { name: string; value: string }[] = [];
-  if (inline?.cameras) extra.push({ name: "cameras", value: inline.cameras });
-  if (inline?.boundary) extra.push({ name: "boundary", value: inline.boundary });
-  return [...base, ...extra];
 }
 
 export function atlasLimitForPreset(preset: ProcessPreset | undefined): number {
@@ -122,55 +118,6 @@ export type ObjectBounds = { center: [number, number, number]; radius: number };
 
 export function boundsInGeo(bounds: ObjectBounds): ObjectBounds {
   return { center: geoFromArcore(bounds.center), radius: bounds.radius };
-}
-
-/** OpenSfM brown model. Focal lengths are divided by the longer image side, which is fx/width when the frame is landscape. */
-export function opensfmCamera(pose: PoseRecord): Record<string, number | string> {
-  const max = Math.max(pose.width, pose.height) || 1;
-  return {
-    projection_type: "brown",
-    width: pose.width,
-    height: pose.height,
-    focal_x: pose.fx / max,
-    focal_y: pose.fy / max,
-    c_x: (pose.cx - pose.width / 2) / max,
-    c_y: (pose.cy - pose.height / 2) / max,
-    k1: 0,
-    k2: 0,
-    p1: 0,
-    p2: 0,
-    k3: 0,
-  };
-}
-
-export function camerasJson(poses: PoseRecord[]): string {
-  const models: Record<string, Record<string, number | string>> = {};
-  for (const pose of poses) {
-    if (!(pose.width > 0) || !(pose.height > 0) || !(pose.fx > 0) || !(pose.fy > 0)) continue;
-    models[`${pose.width}x${pose.height}`] = opensfmCamera(pose);
-  }
-  const values = Object.values(models);
-  if (values.length === 1) models.all = values[0];
-  return JSON.stringify(models);
-}
-
-/** A ring around the rock in the same local tmerc frame as geo.txt, written as lon/lat for ODM's boundary. */
-export function boundaryGeoJson(bounds: ObjectBounds): string {
-  const geo = boundsInGeo(bounds);
-  const earth = 6378137;
-  const ring: [number, number][] = [];
-  const steps = 16;
-  for (let i = 0; i <= steps; i++) {
-    const angle = (i / steps) * Math.PI * 2;
-    const east = geo.center[0] + Math.cos(angle) * geo.radius;
-    const north = geo.center[1] + Math.sin(angle) * geo.radius;
-    ring.push([(east / earth) * (180 / Math.PI), (north / earth) * (180 / Math.PI)]);
-  }
-  return JSON.stringify({
-    type: "Feature",
-    properties: { radius: geo.radius },
-    geometry: { type: "Polygon", coordinates: [ring] },
-  });
 }
 
 export function cameraCenter(matrix: number[]): [number, number, number] | null {
