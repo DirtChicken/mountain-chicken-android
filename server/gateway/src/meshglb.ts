@@ -1,4 +1,4 @@
-import { simplifyMesh } from "./simplify.js";
+import { cleanFragments, simplifyMesh } from "./simplify.js";
 import { atlasFromImage } from "./texture.js";
 
 const MAX_VERTICES = 65000;
@@ -52,11 +52,12 @@ export function parseObj(text: string): ObjMesh {
   return { positions: outPositions, uvs: outUvs, faces };
 }
 
-/** Collapse edges down to the target. Corners keep their UVs, and the surface stays connected. */
+/** Drop stray islands and slivers, then collapse edges down to the target. */
 export function decimateMesh(mesh: ObjMesh, maxTriangles = MAX_TRIANGLES): ObjMesh {
-  if (mesh.faces.length / 3 <= maxTriangles) return mesh;
-  const simplified = simplifyMesh(mesh, maxTriangles);
-  return simplified.faces.length >= 3 ? simplified : mesh;
+  const cleaned = cleanFragments(mesh).mesh;
+  if (cleaned.faces.length / 3 <= maxTriangles) return cleaned.faces.length >= 3 ? cleaned : mesh;
+  const simplified = simplifyMesh(cleaned, maxTriangles);
+  return simplified.faces.length >= 3 ? simplified : cleaned;
 }
 
 export type CropBounds = { center: [number, number, number]; radius: number };

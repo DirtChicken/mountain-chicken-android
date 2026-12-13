@@ -23,7 +23,7 @@ export const HIGH_OPTIONS: { name: string; value: string }[] = [
   { name: "pc-quality", value: "ultra" },
   { name: "min-num-features", value: "16000" },
   { name: "matcher-neighbors", value: "12" },
-  { name: "mesh-octree-depth", value: "12" },
+  { name: "mesh-octree-depth", value: "11" },
   { name: "mesh-size", value: "600000" },
   { name: "max-concurrency", value: "6" },
   ...SHARED_OPTIONS,
@@ -102,9 +102,36 @@ export function geoHandedness(): number {
   return x[0] * cross[0] + x[1] * cross[1] + x[2] * cross[2];
 }
 
+/** Local tmerc at lon 0, lat 0. ODM writes shots.geojson back in EPSG:4326 degrees. */
+export const GEO_PROJ = "+proj=tmerc +lat_0=0 +lon_0=0 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs";
+const EARTH_RADIUS = 6378137;
+
+/** Metres per degree at the geo.txt origin. Longitude is scaled by cos(latitude). */
+export function localMetersPerDegree(latitudeDegrees = 0): { longitude: number; latitude: number } {
+  return {
+    longitude: (Math.PI / 180) * EARTH_RADIUS * Math.cos((latitudeDegrees * Math.PI) / 180),
+    latitude: (Math.PI / 180) * EARTH_RADIUS,
+  };
+}
+
+export function lonLatFromLocalMeters(east: number, north: number, altitude: number): [number, number, number] {
+  const scale = localMetersPerDegree();
+  return [east / scale.longitude, north / scale.latitude, altitude];
+}
+
+/** Inverse of geoFromArcore: mesh easting, northing, altitude back to ARCore. */
+export function arcoreFromGeo(center: [number, number, number]): [number, number, number] {
+  return [center[0], center[2], -center[1]];
+}
+
+/** Our geo.txt projection, and EPSG:4326, both come back as lon/lat in shots.geojson. */
+export function shotsAreGeographic(projLine: string): boolean {
+  return /EPSG:4326|\+proj=(tmerc|longlat|latlong)/i.test(projLine);
+}
+
 /** Local meter frame from ARCore, not a GPS fix. The phone still aligns the finished mesh. */
 export function geoText(poses: PoseRecord[]): string {
-  const lines = ["+proj=tmerc +lat_0=0 +lon_0=0 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m +no_defs"];
+  const lines = [GEO_PROJ];
   for (const pose of poses) {
     const center = cameraCenter(pose.worldFromCamera);
     if (!center) continue;
@@ -175,12 +202,14 @@ type ShotFeature = {
   geometry?: { type?: string; coordinates?: number[] };
 };
 
+export type ShotFrame = { offset?: GeoOffset | null; geographic?: boolean };
+
 /**
- * Camera centres from the GeoJSON point, which is the same frame as the textured mesh.
- * The rotation/translation properties are a different frame and can sit tens of kilometres away.
- * A large georeferencing offset is removed when the points still include it.
+ * Camera centres from the GeoJSON point. ODM writes that point in EPSG:4326.
+ * geographic converts those degrees with the inverse of geoText, including cos(lat) on longitude.
+ * Rotation and translation are ignored: they are a different frame.
  */
-export function centersFromShotsGeoJson(json: unknown, offset?: GeoOffset | null): { name: string; center: [number, number, number] }[] {
+export function centersFromShotsGeoJson(json: unknown, frame?: ShotFrame): { name: string; center: [number, number, number] }[] {
   const features = (json as { features?: ShotFeature[] }).features;
   if (!features) return [];
   const raw: { name: string; center: [number, number, number] }[] = [];
@@ -194,25 +223,20 @@ export function centersFromShotsGeoJson(json: unknown, offset?: GeoOffset | null
     if (![x, y, z].every((value) => Number.isFinite(value))) continue;
     raw.push({ name, center: [x, y, z] });
   }
-  return placeInMeshFrame(raw, offset ?? null);
+  return placeInMeshFrame(raw, frame?.offset ?? null, frame?.geographic === true);
 }
 
 function placeInMeshFrame(
   centers: { name: string; center: [number, number, number] }[],
   offset: GeoOffset | null,
+  geographic: boolean,
 ): { name: string; center: [number, number, number] }[] {
   if (!centers.length) return centers;
-  let maxAbs = 0;
-  for (const item of centers) maxAbs = Math.max(maxAbs, Math.abs(item.center[0]), Math.abs(item.center[1]));
-  const degrees = maxAbs > 20 && maxAbs <= 180;
+  const scale = localMetersPerDegree();
   const shifted = centers.map((item) => {
-    let [x, y, z] = item.center;
-    if (degrees) {
-      const radius = 6378137;
-      x = (x * Math.PI) / 180 * radius;
-      y = (y * Math.PI) / 180 * radius;
-    }
-    return { name: item.name, center: [x, y, z] as [number, number, number] };
+    const [x, y, z] = item.center;
+    if (!geographic) return item;
+    return { name: item.name, center: [x * scale.longitude, y * scale.latitude, z] as [number, number, number] };
   });
   if (!offset) return shifted;
   let meanX = 0;
@@ -237,7 +261,21 @@ function placeInMeshFrame(
 
 export type AlignmentFit = { trusted: boolean; scale: number | null; rms: number | null; reason?: string };
 
-/** Reject a camera fit that would shrink the rock away or miss it by more than 10 cm. */
+/** 12 cm, or 3% of the ARCore camera span when the walk is larger than that. */
+export function alignmentRmsLimit(pairs: { target: [number, number, number] }[]): number {
+  let min = [Infinity, Infinity, Infinity];
+  let max = [-Infinity, -Infinity, -Infinity];
+  for (const pair of pairs) {
+    for (let axis = 0; axis < 3; axis++) {
+      min[axis] = Math.min(min[axis], pair.target[axis]);
+      max[axis] = Math.max(max[axis], pair.target[axis]);
+    }
+  }
+  const span = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  return Math.max(0.12, span * 0.03);
+}
+
+/** Reject a camera fit that would shrink the rock away or miss it by more than the RMS limit. */
 export function assessAlignment(pairs: { source: [number, number, number]; target: [number, number, number] }[]): AlignmentFit {
   if (pairs.length < 3) return { trusted: false, scale: null, rms: null, reason: "fewer than 3 camera pairs" };
   const fit = umeyama(pairs);
@@ -245,8 +283,9 @@ export function assessAlignment(pairs: { source: [number, number, number]; targe
   if (fit.scale < 0.5 || fit.scale > 2) {
     return { trusted: false, scale: fit.scale, rms: fit.rms, reason: `scale ${fit.scale.toFixed(3)} is outside 0.5 to 2` };
   }
-  if (fit.rms > 0.1) {
-    return { trusted: false, scale: fit.scale, rms: fit.rms, reason: `rms ${(fit.rms * 100).toFixed(1)} cm is over 10 cm` };
+  const limit = alignmentRmsLimit(pairs);
+  if (fit.rms > limit) {
+    return { trusted: false, scale: fit.scale, rms: fit.rms, reason: `rms ${(fit.rms * 100).toFixed(1)} cm is over ${(limit * 100).toFixed(0)} cm` };
   }
   return { trusted: true, scale: fit.scale, rms: fit.rms };
 }

@@ -184,6 +184,290 @@ export function simplifyMesh(mesh: Surface, targetTriangles: number): Surface {
   return faces.length >= 3 ? { positions, uvs, faces } : mesh;
 }
 
+export type FragmentReport = {
+  before: number;
+  after: number;
+  beforeTriangles: number;
+  afterTriangles: number;
+  largestBefore: number;
+};
+
+/** Components after welding vertices that share a position, even when their UVs differ. */
+export function positionComponents(mesh: Surface): { components: number; largest: number; triangles: number } {
+  const triangles = mesh.faces.length / 3;
+  if (!triangles) return { components: 0, largest: 0, triangles: 0 };
+  const keys = new Array<string>(mesh.positions.length / 3);
+  const parent = new Map<string, string>();
+  const find = (key: string): string => {
+    let at = key;
+    while (parent.get(at) !== at) {
+      parent.set(at, parent.get(parent.get(at)!)!);
+      at = parent.get(at)!;
+    }
+    return at;
+  };
+  const union = (left: string, right: string) => {
+    const a = find(left);
+    const b = find(right);
+    if (a !== b) parent.set(b, a);
+  };
+  for (let index = 0; index < keys.length; index++) {
+    const key = weldKey(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2]);
+    keys[index] = key;
+    if (!parent.has(key)) parent.set(key, key);
+  }
+  for (let face = 0; face < triangles; face++) {
+    union(keys[mesh.faces[face * 3]], keys[mesh.faces[face * 3 + 1]]);
+    union(keys[mesh.faces[face * 3 + 1]], keys[mesh.faces[face * 3 + 2]]);
+  }
+  const counts = new Map<string, number>();
+  for (let face = 0; face < triangles; face++) {
+    const root = find(keys[mesh.faces[face * 3]]);
+    counts.set(root, (counts.get(root) ?? 0) + 1);
+  }
+  let largest = 0;
+  for (const count of counts.values()) largest = Math.max(largest, count);
+  return { components: counts.size, largest, triangles };
+}
+
+/**
+ * Weld corners that share a position and a UV, drop islands under 0.5% or 3 cm,
+ * drop skinny slivers, and fill boundary loops shorter than 30 edges.
+ */
+export function cleanFragments(mesh: Surface): { mesh: Surface; report: FragmentReport } {
+  const before = positionComponents(mesh);
+  const welded = weldMatchingCorners(mesh);
+  const kept = dropSmallIslands(welded);
+  const solid = dropSlivers(kept);
+  const filled = fillSmallHoles(solid);
+  const compact = compactSurface(filled);
+  const after = positionComponents(compact);
+  return {
+    mesh: compact.faces.length >= 3 ? compact : mesh,
+    report: {
+      before: before.components,
+      after: after.components,
+      beforeTriangles: before.triangles,
+      afterTriangles: after.triangles,
+      largestBefore: before.largest,
+    },
+  };
+}
+
+function weldKey(x: number, y: number, z: number): string {
+  const step = 0.0005;
+  return `${Math.round(x / step)},${Math.round(y / step)},${Math.round(z / step)}`;
+}
+
+function weldMatchingCorners(mesh: Surface): Surface {
+  const map = new Map<string, number>();
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const faces: number[] = [];
+  for (let index = 0; index < mesh.faces.length; index++) {
+    const vertex = mesh.faces[index];
+    const x = mesh.positions[vertex * 3];
+    const y = mesh.positions[vertex * 3 + 1];
+    const z = mesh.positions[vertex * 3 + 2];
+    const u = mesh.uvs[vertex * 2] ?? 0;
+    const v = mesh.uvs[vertex * 2 + 1] ?? 0;
+    const key = `${weldKey(x, y, z)}|${Math.round(u * 1000)},${Math.round(v * 1000)}`;
+    let next = map.get(key);
+    if (next == null) {
+      next = positions.length / 3;
+      map.set(key, next);
+      positions.push(x, y, z);
+      uvs.push(u, v);
+    }
+    faces.push(next);
+  }
+  return { positions, uvs, faces };
+}
+
+function dropSmallIslands(mesh: Surface): Surface {
+  const stats = positionComponents(mesh);
+  if (stats.components <= 1) return mesh;
+  const keys = new Array<string>(mesh.positions.length / 3);
+  const parent = new Map<string, string>();
+  const find = (key: string): string => {
+    let at = key;
+    while (parent.get(at) !== at) {
+      parent.set(at, parent.get(parent.get(at)!)!);
+      at = parent.get(at)!;
+    }
+    return at;
+  };
+  const union = (left: string, right: string) => {
+    const a = find(left);
+    const b = find(right);
+    if (a !== b) parent.set(b, a);
+  };
+  for (let index = 0; index < keys.length; index++) {
+    const key = weldKey(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2]);
+    keys[index] = key;
+    if (!parent.has(key)) parent.set(key, key);
+  }
+  const triangles = mesh.faces.length / 3;
+  for (let face = 0; face < triangles; face++) {
+    union(keys[mesh.faces[face * 3]], keys[mesh.faces[face * 3 + 1]]);
+    union(keys[mesh.faces[face * 3 + 1]], keys[mesh.faces[face * 3 + 2]]);
+  }
+  const groups = new Map<string, number[]>();
+  for (let face = 0; face < triangles; face++) {
+    const root = find(keys[mesh.faces[face * 3]]);
+    const list = groups.get(root);
+    if (list) list.push(face);
+    else groups.set(root, [face]);
+  }
+  const faces: number[] = [];
+  for (const list of groups.values()) {
+    if (list.length === stats.largest) {
+      for (const face of list) faces.push(mesh.faces[face * 3], mesh.faces[face * 3 + 1], mesh.faces[face * 3 + 2]);
+      continue;
+    }
+    let min = [Infinity, Infinity, Infinity];
+    let max = [-Infinity, -Infinity, -Infinity];
+    for (const face of list) {
+      for (let corner = 0; corner < 3; corner++) {
+        const vertex = mesh.faces[face * 3 + corner];
+        for (let axis = 0; axis < 3; axis++) {
+          const value = mesh.positions[vertex * 3 + axis];
+          min[axis] = Math.min(min[axis], value);
+          max[axis] = Math.max(max[axis], value);
+        }
+      }
+    }
+    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+    const tinyCount = list.length < stats.triangles * 0.005;
+    if (tinyCount || span < 0.03) continue;
+    for (const face of list) faces.push(mesh.faces[face * 3], mesh.faces[face * 3 + 1], mesh.faces[face * 3 + 2]);
+  }
+  return compactSurface({ positions: mesh.positions, uvs: mesh.uvs, faces });
+}
+
+function dropSlivers(mesh: Surface): Surface {
+  const faces: number[] = [];
+  for (let index = 0; index < mesh.faces.length; index += 3) {
+    const a = mesh.faces[index];
+    const b = mesh.faces[index + 1];
+    const c = mesh.faces[index + 2];
+    if (sliver(mesh, a, b, c)) continue;
+    faces.push(a, b, c);
+  }
+  return { positions: mesh.positions, uvs: mesh.uvs, faces };
+}
+
+function sliver(mesh: Surface, a: number, b: number, c: number): boolean {
+  const ab = edgeLength(mesh, a, b);
+  const bc = edgeLength(mesh, b, c);
+  const ca = edgeLength(mesh, c, a);
+  const longest = Math.max(ab, bc, ca);
+  if (longest < 1e-8) return true;
+  const ux = mesh.positions[b * 3] - mesh.positions[a * 3];
+  const uy = mesh.positions[b * 3 + 1] - mesh.positions[a * 3 + 1];
+  const uz = mesh.positions[b * 3 + 2] - mesh.positions[a * 3 + 2];
+  const vx = mesh.positions[c * 3] - mesh.positions[a * 3];
+  const vy = mesh.positions[c * 3 + 1] - mesh.positions[a * 3 + 1];
+  const vz = mesh.positions[c * 3 + 2] - mesh.positions[a * 3 + 2];
+  const area = 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+  const altitude = (2 * area) / longest;
+  return altitude < 0.002 && longest > 0.015;
+}
+
+function edgeLength(mesh: Surface, a: number, b: number): number {
+  const dx = mesh.positions[a * 3] - mesh.positions[b * 3];
+  const dy = mesh.positions[a * 3 + 1] - mesh.positions[b * 3 + 1];
+  const dz = mesh.positions[a * 3 + 2] - mesh.positions[b * 3 + 2];
+  return Math.hypot(dx, dy, dz);
+}
+
+function fillSmallHoles(mesh: Surface): Surface {
+  const count = new Map<string, number>();
+  const next = new Map<string, number[]>();
+  const add = (from: number, to: number) => {
+    const key = from < to ? `${from},${to}` : `${to},${from}`;
+    count.set(key, (count.get(key) ?? 0) + 1);
+    const list = next.get(String(from));
+    if (list) list.push(to);
+    else next.set(String(from), [to]);
+  };
+  for (let index = 0; index < mesh.faces.length; index += 3) {
+    const a = mesh.faces[index];
+    const b = mesh.faces[index + 1];
+    const c = mesh.faces[index + 2];
+    add(a, b);
+    add(b, c);
+    add(c, a);
+  }
+  const boundary = new Map<number, number[]>();
+  for (const [key, used] of count) {
+    if (used !== 1) continue;
+    const [left, right] = key.split(",").map(Number);
+    const forward = next.get(String(left))?.includes(right);
+    const from = forward ? left : right;
+    const to = forward ? right : left;
+    const list = boundary.get(from);
+    if (list) list.push(to);
+    else boundary.set(from, [to]);
+  }
+  const seen = new Set<string>();
+  const faces = mesh.faces.slice();
+  for (const start of boundary.keys()) {
+    const loop = traceLoop(boundary, start, seen);
+    if (!loop || loop.length < 3 || loop.length > 30) continue;
+    let min = [Infinity, Infinity, Infinity];
+    let max = [-Infinity, -Infinity, -Infinity];
+    for (const vertex of loop) {
+      for (let axis = 0; axis < 3; axis++) {
+        const value = mesh.positions[vertex * 3 + axis];
+        min[axis] = Math.min(min[axis], value);
+        max[axis] = Math.max(max[axis], value);
+      }
+    }
+    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+    if (span > 0.15) continue;
+    for (let index = 1; index < loop.length - 1; index++) faces.push(loop[0], loop[index], loop[index + 1]);
+  }
+  return { positions: mesh.positions, uvs: mesh.uvs, faces };
+}
+
+function traceLoop(boundary: Map<number, number[]>, start: number, seen: Set<string>): number[] | null {
+  const first = boundary.get(start)?.[0];
+  if (first == null || seen.has(`${start},${first}`)) return null;
+  const loop = [start];
+  let previous = start;
+  let current = first;
+  seen.add(`${start},${first}`);
+  for (let guard = 0; guard < 40 && current !== start; guard++) {
+    loop.push(current);
+    const choices = boundary.get(current) ?? [];
+    const nextVertex = choices.find((candidate) => candidate !== previous && !seen.has(`${current},${candidate}`)) ?? choices.find((candidate) => candidate !== previous);
+    if (nextVertex == null) return null;
+    seen.add(`${current},${nextVertex}`);
+    previous = current;
+    current = nextVertex;
+  }
+  return current === start ? loop : null;
+}
+
+function compactSurface(mesh: Surface): Surface {
+  const map = new Map<number, number>();
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const faces: number[] = [];
+  for (const vertex of mesh.faces) {
+    let next = map.get(vertex);
+    if (next == null) {
+      next = positions.length / 3;
+      map.set(vertex, next);
+      positions.push(mesh.positions[vertex * 3], mesh.positions[vertex * 3 + 1], mesh.positions[vertex * 3 + 2]);
+      uvs.push(mesh.uvs[vertex * 2] ?? 0, mesh.uvs[vertex * 2 + 1] ?? 0);
+    }
+    faces.push(next);
+  }
+  return { positions, uvs, faces };
+}
+
 export function componentCount(mesh: Surface): number {
   const count = mesh.positions.length / 3;
   const parent = new Int32Array(count).map((_, index) => index);

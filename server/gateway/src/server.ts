@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, assessAlignment, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, meshFrameOffset, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, GEO_PROJ, assessAlignment, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, meshFrameOffset, optionsForPreset, pairCenters, shotsAreGeographic, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -329,7 +329,7 @@ async function repackageExisting(options: GatewayOptions, job: JobState): Promis
   const stored = options.store.archivePath(job.id);
   if (!existsSync(stored) && !job.taskId) throw new Error("This job has no stored NodeODM result to pack again");
   job.status = "running";
-  job.message = existsSync(stored) ? "Packing the stored NodeODM result again." : "Downloading the finished NodeODM model to pack it again.";
+  job.message = existsSync(stored) ? "Packing the stored NodeODM result again." : "Fetching the stored task, then packing it.";
   options.store.write(job);
   const archive = existsSync(stored) ? readFileSync(stored) : await options.odm.downloadAll(job.taskId!);
   if (!existsSync(stored)) writeFileSync(stored, archive);
@@ -377,17 +377,20 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
     alignment: { trusted: fit.trusted, scale: fit.scale, rms: fit.rms, reason: fit.reason },
   };
   job.message = fit.trusted
-    ? `Detailed model is ready to line up with the scan. ${pieces}`
-    : `Detailed model is ready in the photogrammetry frame. The camera fit was not trusted${fit.reason ? ` (${fit.reason})` : ""}. ${pieces}`;
+    ? `Repacked model is ready to line up with the scan. ${pieces}`
+    : `Repacked model is ready in the photogrammetry frame. The camera fit was not trusted${fit.reason ? ` (${fit.reason})` : ""}. ${pieces}`;
   options.store.write(job);
 }
 
 function cameraCenters(files: Map<string, Buffer>): { name: string; center: [number, number, number] }[] {
   let offset = null;
+  let geographic = shotsAreGeographic(GEO_PROJ);
   for (const [name, bytes] of files) {
-    if (!/coords\.txt$/i.test(name)) continue;
-    offset = meshFrameOffset(bytes.toString("utf8"));
-    break;
+    if (/coords\.txt$/i.test(name)) offset = meshFrameOffset(bytes.toString("utf8"));
+    if (/geo\.txt$/i.test(name)) {
+      const header = bytes.toString("utf8").split(/\r?\n/).find((line) => line.trim());
+      if (header) geographic = shotsAreGeographic(header);
+    }
   }
   let best: { name: string; center: [number, number, number] }[] = [];
   for (const [name, bytes] of files) {
@@ -403,7 +406,7 @@ function cameraCenters(files: Map<string, Buffer>): { name: string; center: [num
   for (const [name, bytes] of files) {
     if (!/shots\.geojson$/i.test(name)) continue;
     try {
-      const centers = centersFromShotsGeoJson(JSON.parse(bytes.toString("utf8")), offset);
+      const centers = centersFromShotsGeoJson(JSON.parse(bytes.toString("utf8")), { offset, geographic });
       if (centers.length > best.length) best = centers;
     } catch {
       // Same as above.

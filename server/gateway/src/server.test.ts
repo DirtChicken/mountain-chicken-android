@@ -4,9 +4,9 @@ import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, assessAlignment, centersFromShotsGeoJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, meshFrameOffset, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, type OdmClient, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, GEO_PROJ, arcoreFromGeo, assessAlignment, centersFromShotsGeoJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, localMetersPerDegree, lonLatFromLocalMeters, meshFrameOffset, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, shotsAreGeographic, type OdmClient, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb, cropToObject, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
-import { componentCount } from "./simplify.js";
+import { cleanFragments, componentCount } from "./simplify.js";
 import { unzip } from "./zip.js";
 import { encode } from "jpeg-js";
 import { fitAtlas } from "./texture.js";
@@ -19,7 +19,7 @@ test("close-range options ask NodeODM for a high mesh and skip the orthophoto", 
   const names = new Map(CLOSE_RANGE_OPTIONS.map((option) => [option.name, option.value]));
   assert.equal(names.get("feature-quality"), "ultra");
   assert.equal(names.get("pc-quality"), "ultra");
-  assert.equal(names.get("mesh-octree-depth"), "12");
+  assert.equal(names.get("mesh-octree-depth"), "11");
   assert.equal(names.get("mesh-size"), "600000");
   assert.equal(names.get("feature-type"), "sift");
   assert.equal(names.get("matcher-neighbors"), "12");
@@ -352,29 +352,53 @@ test("a dense sheet is decimated under the phone triangle cap and the atlas is u
   assert.equal(built.triangles, 1);
 });
 
-test("shot points are used instead of a kilometre-scale translation", () => {
+test("geo.txt lon/lat shots round-trip to the ARCore centre within 1 mm", () => {
+  assert.equal(shotsAreGeographic(GEO_PROJ), true);
+  const arcore: [number, number, number] = [0.42, 1.15, -0.33];
+  const pose: PoseRecord = {
+    name: "photo-1.jpg",
+    fx: 1000,
+    fy: 1000,
+    cx: 500,
+    cy: 400,
+    width: 1000,
+    height: 800,
+    worldFromCamera: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, arcore[0], arcore[1], arcore[2], 1],
+  };
+  const line = geoText([pose]).trim().split(/\n/)[1];
+  const [, east, north, altitude] = line.split(/\s+/);
+  const [lon, lat, alt] = lonLatFromLocalMeters(Number(east), Number(north), Number(altitude));
   const centers = centersFromShotsGeoJson({
-    features: [
-      {
-        properties: { filename: "photo-1.jpg", rotation: [0, 0, 0], translation: [62000, 0, 0] },
-        geometry: { type: "Point", coordinates: [1.2, -0.4, 1.5] },
-      },
-    ],
-  });
-  assert.deepEqual(centers[0].center, [1.2, -0.4, 1.5]);
-  const offset = meshFrameOffset("+proj=tmerc\n1000 2000\n");
-  assert.ok(offset);
-  const shifted = centersFromShotsGeoJson({
-    features: [
-      {
-        properties: { filename: "photo-1.jpg" },
-        geometry: { type: "Point", coordinates: [1000.5, 2000.25, 3] },
-      },
-    ],
-  }, offset);
-  assert.ok(Math.abs(shifted[0].center[0] - 0.5) < 1e-6);
-  assert.ok(Math.abs(shifted[0].center[1] - 0.25) < 1e-6);
-  assert.equal(shifted[0].center[2], 3);
+    features: [{
+      properties: { filename: "photo-1.jpg", translation: [62000, 0, 0], rotation: [0, 0, 0] },
+      geometry: { type: "Point", coordinates: [lon, lat, alt] },
+    }],
+  }, { geographic: true });
+  const back = arcoreFromGeo(centers[0].center);
+  assert.ok(Math.hypot(back[0] - arcore[0], back[1] - arcore[1], back[2] - arcore[2]) < 0.001, back.join(","));
+  const scale = localMetersPerDegree();
+  assert.ok(Math.abs(lon * scale.longitude - Number(east)) < 1e-6);
+});
+
+test("cleanup drops stray islands and reports the component counts", () => {
+  const rock = gridMesh(8);
+  const positions = rock.positions.slice();
+  const uvs = rock.uvs.slice();
+  const faces = rock.faces.slice();
+  const speck = positions.length / 3;
+  positions.push(3, 3, 0, 3.01, 3, 0, 3, 3.01, 0);
+  uvs.push(0, 0, 1, 0, 0, 1);
+  faces.push(speck, speck + 1, speck + 2);
+  const sliver = positions.length / 3;
+  positions.push(0, 0, 0, 0.2, 0, 0, 0.1, 0.0002, 0);
+  uvs.push(0, 0, 1, 0, 0.5, 0);
+  faces.push(sliver, sliver + 1, sliver + 2);
+  const input = { positions, uvs, faces };
+  const cleaned = cleanFragments(input);
+  assert.ok(cleaned.report.before > cleaned.report.after, `${cleaned.report.before} -> ${cleaned.report.after}`);
+  assert.equal(cleaned.report.after, 1);
+  assert.ok(cleaned.report.afterTriangles < cleaned.report.beforeTriangles);
+  assert.equal(componentCount(cleaned.mesh), 1);
 });
 
 test("a wild camera fit is not shipped as a scale", () => {
@@ -559,6 +583,8 @@ test("repackage uses the stored NodeODM zip", async () => {
       if (status !== "complete" && status !== "failed") await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(status, "complete", message);
+    assert.doesNotMatch(message, /Downloading/);
+    assert.match(message, /Repacked/);
   } finally {
     await gateway.close();
     rmSync(dir, { recursive: true, force: true });
