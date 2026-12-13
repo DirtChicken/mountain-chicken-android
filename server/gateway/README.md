@@ -58,11 +58,11 @@ In the app, open Settings. Server URL `http://192.168.1.147:8787`. App key is th
 - `Authorization: Bearer <APP_KEY>` on every route except `/health`.
 - Photos upload in chunks (`Content-Range: bytes start-end/total`). A dropped upload continues from the last byte.
 - Each photo can include an ARCore pose and intrinsics. Those are stored as `poses.json`. A `geo.txt` in a local meter frame is also sent to NodeODM as a camera prior. The phone still computes the final scale, rotation, and translation from NodeODM's camera positions, so holds stay on the rough scan.
-- The phone chooses Quick or High when it sends the photos. Both use GPU SIFT (`feature-type sift`), ARCore intrinsics in `cameras.json`, and `matcher-neighbors`.
+- The phone chooses Quick or High when it sends the photos. Both use GPU SIFT (`feature-type sift`), ARCore intrinsics in the NodeODM `cameras` option, and `matcher-neighbors`. `cameras` and `boundary` are inline JSON strings. NodeODM rejects a filename for those options.
 - `geo.txt` is easting, northing, altitude as `x, -z, y` from ARCore. That keeps a right-handed frame. `gps-accuracy` is 0.5 m so bundle adjustment can move off a rough prior. The phone still lines the finished mesh up with the scan.
 - Quick: feature-quality high, pc-quality high, `matcher-neighbors` 6, `min-num-features` 12000, mesh octree 11, mesh-size 250000, concurrency 8, atlas 4096.
 - High: feature-quality ultra, pc-quality ultra (depth maps at the photo size), `matcher-neighbors` 12, `min-num-features` 16000, mesh octree 12, mesh-size 600000, concurrency 6, atlas 8192. Ultra is slower than the 2.3.0 high preset. The crop should keep meshing on the rock instead of the whole wall.
-- When the phone sends the coverage-dome centre and radius, `auto-boundary` is off and `boundary.json` limits the reconstruction. The gateway also crops the textured mesh to that cylinder and drops floor that sits more than 4 cm under the rock.
+- When the phone sends the coverage-dome centre and radius, `auto-boundary` is off and the `boundary` option carries the GeoJSON. The gateway also crops the textured mesh to that cylinder and drops floor that sits more than 4 cm under the rock.
 - A photo with no 16-number pose is left out of the NodeODM task. `POST /v1/jobs/<id>/reprocess` starts a stuck job from the photos already stored. The id can be a unique prefix.
 - The textured OBJ and its JPEG atlas become one GLB. Texture `v` is flipped into glTF. The material is lit, not `KHR_materials_unlit`. The mesh is split so each piece has at most 65000 vertices and 16-bit indices.
 

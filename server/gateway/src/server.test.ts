@@ -392,6 +392,68 @@ test("a crop keeps the rock and drops the far wall and the floor", () => {
   assert.ok(cropped.positions[2] > 0.5);
 });
 
+test("cameras and boundary are inline JSON, not uploaded filenames", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mc-gateway-inline-"));
+  let files: { name: string }[] = [];
+  let taskOptions: { name: string; value: string }[] = [];
+  const odm: OdmClient = {
+    reachable: async () => true,
+    createTask: async (sent, options) => {
+      files = sent;
+      taskOptions = options ?? [];
+      return "task-inline";
+    },
+    taskInfo: async () => ({ status: 40, progress: 100 }),
+    downloadAll: async () => storedZip([
+      { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") },
+      { name: "odm_texturing/atlas.jpg", data: tinyJpeg() },
+    ]),
+  };
+  const gateway = createGateway({ key: KEY, store: new JobStore(dir), odm, setupRetryMs: [] });
+  const port = await gateway.listen(0);
+  const headers = { authorization: `Bearer ${KEY}`, "content-type": "application/json" };
+  try {
+    const created = await fetch(`http://127.0.0.1:${port}/v1/jobs`, { method: "POST", headers: { authorization: `Bearer ${KEY}` } });
+    const job = await created.json() as { id: string };
+    for (const name of ["photo-1.jpg", "photo-2.jpg"]) {
+      await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}/photos/${name}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${KEY}`, "content-range": "bytes 0-1/2" },
+        body: Buffer.from("zz"),
+      });
+      await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}/photos/${name}/pose`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ fx: 1263, fy: 1263, cx: 960, cy: 540, width: 1920, height: 1080, worldFromCamera: identity() }),
+      });
+    }
+    const started = await fetch(`http://127.0.0.1:${port}/v1/jobs/${job.id}/reprocess`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ preset: "high", bounds: { center: [1, 2, 3], radius: 1.15 } }),
+    });
+    assert.equal(started.status, 202);
+    for (let i = 0; i < 30 && taskOptions.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    const cameras = taskOptions.find((option) => option.name === "cameras");
+    const boundary = taskOptions.find((option) => option.name === "boundary");
+    assert.ok(cameras);
+    assert.ok(boundary);
+    assert.notEqual(cameras.value, "cameras.json");
+    assert.notEqual(boundary.value, "boundary.json");
+    const model = JSON.parse(cameras.value) as { all: { focal_x: number; projection_type: string } };
+    assert.equal(model.all.projection_type, "brown");
+    assert.ok(model.all.focal_x > 0.6 && model.all.focal_x < 0.7);
+    const ring = JSON.parse(boundary.value) as { type: string; geometry: { type: string } };
+    assert.equal(ring.type, "Feature");
+    assert.equal(ring.geometry.type, "Polygon");
+    assert.equal(taskOptions.find((option) => option.name === "auto-boundary")?.value, "false");
+    assert.deepEqual(files.map((file) => file.name).sort(), ["geo.txt", "photo-1.jpg", "photo-2.jpg", "poses.json"]);
+  } finally {
+    await gateway.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("obj triangles survive parsing", () => {
   const mesh = parseObj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
   assert.equal(mesh.faces.length, 3);

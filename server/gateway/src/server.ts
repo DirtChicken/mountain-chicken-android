@@ -251,6 +251,7 @@ async function runUntilBuilt(
   job: JobState,
   files: { name: string; bytes: Buffer }[],
   retryMs: number[],
+  taskOptions: { name: string; value: string }[],
 ): Promise<string> {
   const maxAttempts = retryMs.length + 1;
   let lastError = "NodeODM failed";
@@ -263,7 +264,7 @@ async function runUntilBuilt(
     }
     let taskId: string;
     try {
-      taskId = await options.odm.createTask(files, optionsForPreset(job.preset, Boolean(job.bounds)));
+      taskId = await options.odm.createTask(files, taskOptions);
     } catch (error) {
       lastError = error instanceof Error ? error.message : "NodeODM could not be reached";
       if (attempt < maxAttempts - 1 && isRetryableOdmFailure({ thrown: error })) continue;
@@ -309,15 +310,15 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   const files = names.map((name) => ({ name, bytes: readFileSync(options.store.photoPath(job.id, name)) }));
   const poses = names.map((name) => job.poses[name]).filter((pose): pose is PoseRecord => Boolean(pose));
   files.push({ name: "poses.json", bytes: Buffer.from(JSON.stringify(poses)) });
-  if (poses.length) {
-    files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
-    files.push({ name: "cameras.json", bytes: Buffer.from(camerasJson(poses)) });
-  }
-  if (job.bounds) files.push({ name: "boundary.json", bytes: Buffer.from(boundaryGeoJson(job.bounds)) });
+  if (poses.length) files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
+  const taskOptions = optionsForPreset(job.preset, {
+    cameras: poses.length ? camerasJson(poses) : undefined,
+    boundary: job.bounds ? boundaryGeoJson(job.bounds) : undefined,
+  });
   const started = Date.now();
-  job.report = { options: optionsForPreset(job.preset, Boolean(job.bounds)), startedAt: new Date(started).toISOString() };
+  job.report = { options: taskOptions, startedAt: new Date(started).toISOString() };
   const retryMs = options.setupRetryMs ?? [3000, 8000];
-  const taskId = await runUntilBuilt(options, job, files, retryMs);
+  const taskId = await runUntilBuilt(options, job, files, retryMs, taskOptions);
   const archive = await options.odm.downloadAll(taskId);
   await writePackagedModel(options, job, archive, new Date(started).toISOString());
 }

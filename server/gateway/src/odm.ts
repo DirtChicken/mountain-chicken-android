@@ -45,13 +45,19 @@ export const CLOSE_RANGE_OPTIONS = HIGH_OPTIONS;
 
 export type ProcessPreset = "quick" | "high";
 
-export function optionsForPreset(preset: ProcessPreset | undefined, hasBoundary = false): { name: string; value: string }[] {
+/** NodeODM's cameras and boundary options are domain json: the value is the JSON text, not a filename. */
+export function optionsForPreset(
+  preset: ProcessPreset | undefined,
+  inline?: { cameras?: string; boundary?: string },
+): { name: string; value: string }[] {
+  const hasBoundary = Boolean(inline?.boundary);
   const base = (preset === "quick" ? QUICK_OPTIONS : HIGH_OPTIONS).map((option) =>
     option.name === "auto-boundary" ? { name: "auto-boundary", value: hasBoundary ? "false" : "true" } : option,
   );
-  const files = [{ name: "cameras", value: "cameras.json" }];
-  if (hasBoundary) files.push({ name: "boundary", value: "boundary.json" });
-  return [...base, ...files];
+  const extra: { name: string; value: string }[] = [];
+  if (inline?.cameras) extra.push({ name: "cameras", value: inline.cameras });
+  if (inline?.boundary) extra.push({ name: "boundary", value: inline.boundary });
+  return [...base, ...extra];
 }
 
 export function atlasLimitForPreset(preset: ProcessPreset | undefined): number {
