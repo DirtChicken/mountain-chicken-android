@@ -4,7 +4,7 @@ import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, GEO_PROJ, arcoreFromGeo, assessAlignment, centersFromShotsGeoJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, isRetryableOdmFailure, localMetersPerDegree, lonLatFromLocalMeters, meshFrameOffset, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, shotsAreGeographic, type OdmClient, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, GEO_PROJ, arcoreFromGeo, assessAlignment, centersFromShotsGeoJson, geoFromArcore, geoHandedness, geoText, centersFromReconstruction, geographicShotsFromHeader, isRetryableOdmFailure, localMetersPerDegree, lonLatFromLocalMeters, odmErrorFromPayload, opensfmCenter, optionsForPreset, pairCenters, shotsAreGeographic, type OdmClient, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb, cropToObject, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
 import { cleanFragments, componentCount } from "./simplify.js";
 import { unzip } from "./zip.js";
@@ -352,6 +352,19 @@ test("a dense sheet is decimated under the phone triangle cap and the atlas is u
   assert.equal(built.triangles, 1);
 });
 
+test("a UTM model header does not turn degree conversion off", () => {
+  assert.equal(geographicShotsFromHeader("WGS84 UTM 31N"), true);
+  assert.equal(geographicShotsFromHeader("WGS84 UTM 30N"), true);
+  assert.equal(geographicShotsFromHeader(undefined), true);
+  const degrees = 1e-5;
+  const centers = centersFromShotsGeoJson({
+    features: [{ properties: { filename: "photo-1.jpg" }, geometry: { type: "Point", coordinates: [degrees, 0, 1] } }],
+  }, { geographic: geographicShotsFromHeader("WGS84 UTM 31N") });
+  const metres = degrees * localMetersPerDegree().longitude;
+  assert.ok(Math.abs(centers[0].center[0] - metres) < 1e-4, String(centers[0].center[0]));
+  assert.ok(metres > 1);
+});
+
 test("geo.txt lon/lat shots round-trip to the ARCore centre within 1 mm", () => {
   assert.equal(shotsAreGeographic(GEO_PROJ), true);
   const arcore: [number, number, number] = [0.42, 1.15, -0.33];
@@ -378,6 +391,27 @@ test("geo.txt lon/lat shots round-trip to the ARCore centre within 1 mm", () => 
   assert.ok(Math.hypot(back[0] - arcore[0], back[1] - arcore[1], back[2] - arcore[2]) < 0.001, back.join(","));
   const scale = localMetersPerDegree();
   assert.ok(Math.abs(lon * scale.longitude - Number(east)) < 1e-6);
+});
+
+test("a 2 mm crack welds shut and a distant speck is dropped", () => {
+  const rock = gridMesh(6);
+  const positions = rock.positions.slice();
+  const uvs = rock.uvs.slice();
+  const faces = rock.faces.slice();
+  const copy = positions.length / 3;
+  for (let index = 0; index < rock.positions.length; index += 3) {
+    positions.push(rock.positions[index] + 0.002, rock.positions[index + 1], rock.positions[index + 2]);
+    uvs.push(rock.uvs[index / 3 * 2] ?? 0, rock.uvs[index / 3 * 2 + 1] ?? 0);
+  }
+  for (let index = 0; index < rock.faces.length; index++) faces.push(rock.faces[index] + copy);
+  const speck = positions.length / 3;
+  positions.push(4, 4, 0, 4.02, 4, 0, 4, 4.02, 0);
+  uvs.push(0, 0, 1, 0, 0, 1);
+  faces.push(speck, speck + 1, speck + 2);
+  const cleaned = cleanFragments({ positions, uvs, faces });
+  assert.ok(cleaned.report.before >= 3, `before ${cleaned.report.before}`);
+  assert.equal(cleaned.report.after, 1);
+  assert.ok(cleaned.report.afterTriangles < cleaned.report.beforeTriangles);
 });
 
 test("cleanup drops stray islands and reports the component counts", () => {
@@ -550,6 +584,7 @@ test("repackage uses the stored NodeODM zip", async () => {
   const job = store.create();
   job.taskId = "task-stored";
   job.status = "complete";
+  job.report = { options: [], startedAt: new Date(Date.now() - 3_600_000).toISOString() };
   store.write(job);
   const { writeFileSync } = await import("node:fs");
   writeFileSync(store.archivePath(job.id), storedZip([
@@ -585,6 +620,8 @@ test("repackage uses the stored NodeODM zip", async () => {
     assert.equal(status, "complete", message);
     assert.doesNotMatch(message, /Downloading/);
     assert.match(message, /Repacked/);
+    const saved = store.read(job.id);
+    assert.ok(saved?.report?.seconds != null && saved.report.seconds < 30, String(saved?.report?.seconds));
   } finally {
     await gateway.close();
     rmSync(dir, { recursive: true, force: true });

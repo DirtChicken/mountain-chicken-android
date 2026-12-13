@@ -52,12 +52,12 @@ export function parseObj(text: string): ObjMesh {
   return { positions: outPositions, uvs: outUvs, faces };
 }
 
-/** Drop stray islands and slivers, then collapse edges down to the target. */
+/** Snap cracks, drop islands, collapse edges, then drop anything the collapse split off. Runs before the 16-bit split. */
 export function decimateMesh(mesh: ObjMesh, maxTriangles = MAX_TRIANGLES): ObjMesh {
   const cleaned = cleanFragments(mesh).mesh;
-  if (cleaned.faces.length / 3 <= maxTriangles) return cleaned.faces.length >= 3 ? cleaned : mesh;
-  const simplified = simplifyMesh(cleaned, maxTriangles);
-  return simplified.faces.length >= 3 ? simplified : cleaned;
+  const simplified = cleaned.faces.length / 3 <= maxTriangles ? cleaned : simplifyMesh(cleaned, maxTriangles);
+  const settled = cleanFragments(simplified.faces.length >= 3 ? simplified : cleaned).mesh;
+  return settled.faces.length >= 3 ? settled : cleaned;
 }
 
 export type CropBounds = { center: [number, number, number]; radius: number };

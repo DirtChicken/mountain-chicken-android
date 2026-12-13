@@ -193,7 +193,10 @@ export type FragmentReport = {
 };
 
 /** Components after welding vertices that share a position, even when their UVs differ. */
-export function positionComponents(mesh: Surface): { components: number; largest: number; triangles: number } {
+const CRACK_METRES = 0.004;
+const TIGHT_METRES = 0.0005;
+
+export function positionComponents(mesh: Surface, step = CRACK_METRES): { components: number; largest: number; triangles: number } {
   const triangles = mesh.faces.length / 3;
   if (!triangles) return { components: 0, largest: 0, triangles: 0 };
   const keys = new Array<string>(mesh.positions.length / 3);
@@ -212,7 +215,7 @@ export function positionComponents(mesh: Surface): { components: number; largest
     if (a !== b) parent.set(b, a);
   };
   for (let index = 0; index < keys.length; index++) {
-    const key = weldKey(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2]);
+    const key = weldKey(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2], step);
     keys[index] = key;
     if (!parent.has(key)) parent.set(key, key);
   }
@@ -231,17 +234,19 @@ export function positionComponents(mesh: Surface): { components: number; largest
 }
 
 /**
- * Weld corners that share a position and a UV, drop islands under 0.5% or 3 cm,
- * drop skinny slivers, and fill boundary loops shorter than 30 edges.
+ * Snap vertices that sit within 4 mm, then drop islands under 2% of the largest
+ * position-welded piece or under 3 cm. Per-corner UVs stay on their own vertices.
+ * Slivers go, and boundary loops shorter than 30 edges are filled.
  */
 export function cleanFragments(mesh: Surface): { mesh: Surface; report: FragmentReport } {
-  const before = positionComponents(mesh);
-  const welded = weldMatchingCorners(mesh);
+  const before = positionComponents(mesh, TIGHT_METRES);
+  const snapped = snapPositions(mesh, CRACK_METRES);
+  const welded = weldMatchingCorners(snapped);
   const kept = dropSmallIslands(welded);
   const solid = dropSlivers(kept);
   const filled = fillSmallHoles(solid);
   const compact = compactSurface(filled);
-  const after = positionComponents(compact);
+  const after = positionComponents(compact, TIGHT_METRES);
   return {
     mesh: compact.faces.length >= 3 ? compact : mesh,
     report: {
@@ -254,9 +259,39 @@ export function cleanFragments(mesh: Surface): { mesh: Surface; report: Fragment
   };
 }
 
-function weldKey(x: number, y: number, z: number): string {
-  const step = 0.0005;
+function weldKey(x: number, y: number, z: number, step = CRACK_METRES): string {
   return `${Math.round(x / step)},${Math.round(y / step)},${Math.round(z / step)}`;
+}
+
+function snapPositions(mesh: Surface, step: number): Surface {
+  const groups = new Map<string, number[]>();
+  const count = mesh.positions.length / 3;
+  for (let index = 0; index < count; index++) {
+    const key = weldKey(mesh.positions[index * 3], mesh.positions[index * 3 + 1], mesh.positions[index * 3 + 2], step);
+    const list = groups.get(key);
+    if (list) list.push(index);
+    else groups.set(key, [index]);
+  }
+  const positions = mesh.positions.slice();
+  for (const group of groups.values()) {
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    for (const index of group) {
+      x += mesh.positions[index * 3];
+      y += mesh.positions[index * 3 + 1];
+      z += mesh.positions[index * 3 + 2];
+    }
+    x /= group.length;
+    y /= group.length;
+    z /= group.length;
+    for (const index of group) {
+      positions[index * 3] = x;
+      positions[index * 3 + 1] = y;
+      positions[index * 3 + 2] = z;
+    }
+  }
+  return { positions, uvs: mesh.uvs, faces: mesh.faces };
 }
 
 function weldMatchingCorners(mesh: Surface): Surface {
@@ -338,8 +373,8 @@ function dropSmallIslands(mesh: Surface): Surface {
       }
     }
     const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    const tinyCount = list.length < stats.triangles * 0.005;
-    if (tinyCount || span < 0.03) continue;
+    const small = list.length < stats.largest * 0.02;
+    if (small || span < 0.03) continue;
     for (const face of list) faces.push(mesh.faces[face * 3], mesh.faces[face * 3 + 1], mesh.faces[face * 3 + 2]);
   }
   return compactSurface({ positions: mesh.positions, uvs: mesh.uvs, faces });

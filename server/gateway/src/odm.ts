@@ -129,6 +129,17 @@ export function shotsAreGeographic(projLine: string): boolean {
   return /EPSG:4326|\+proj=(tmerc|longlat|latlong)/i.test(projLine);
 }
 
+/**
+ * ODM's odm_georeferencing_model_geo.txt says "WGS84 UTM 31N". That is not the
+ * proj string this gateway wrote, and it must not turn the degree conversion off.
+ * Only an explicit +proj= or EPSG: header can change the default.
+ */
+export function geographicShotsFromHeader(header: string | undefined): boolean {
+  const line = header?.trim() ?? "";
+  if (!/^\+proj=|^EPSG:/i.test(line)) return true;
+  return shotsAreGeographic(line);
+}
+
 /** Local meter frame from ARCore, not a GPS fix. The phone still aligns the finished mesh. */
 export function geoText(poses: PoseRecord[]): string {
   const lines = [GEO_PROJ];
@@ -261,7 +272,7 @@ function placeInMeshFrame(
 
 export type AlignmentFit = { trusted: boolean; scale: number | null; rms: number | null; reason?: string };
 
-/** 12 cm, or 3% of the ARCore camera span when the walk is larger than that. */
+/** 15 cm, or 5% of the ARCore camera span when the walk is larger than that. */
 export function alignmentRmsLimit(pairs: { target: [number, number, number] }[]): number {
   let min = [Infinity, Infinity, Infinity];
   let max = [-Infinity, -Infinity, -Infinity];
@@ -272,7 +283,7 @@ export function alignmentRmsLimit(pairs: { target: [number, number, number] }[])
     }
   }
   const span = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-  return Math.max(0.12, span * 0.03);
+  return Math.max(0.15, span * 0.05);
 }
 
 /** Reject a camera fit that would shrink the rock away or miss it by more than the RMS limit. */

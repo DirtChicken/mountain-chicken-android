@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, GEO_PROJ, assessAlignment, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, meshFrameOffset, optionsForPreset, pairCenters, shotsAreGeographic, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, assessAlignment, atlasLimitForPreset, boundsInGeo, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, meshFrameOffset, optionsForPreset, pairCenters, stageFromOdmProgress, type OdmClient, type OdmInfo, type PoseRecord, type ProcessPreset } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -333,7 +333,8 @@ async function repackageExisting(options: GatewayOptions, job: JobState): Promis
   options.store.write(job);
   const archive = existsSync(stored) ? readFileSync(stored) : await options.odm.downloadAll(job.taskId!);
   if (!existsSync(stored)) writeFileSync(stored, archive);
-  await writePackagedModel(options, job, archive, job.report?.startedAt ?? job.createdAt);
+  const started = Date.now();
+  await writePackagedModel(options, job, archive, new Date(started).toISOString());
 }
 
 async function writePackagedModel(options: GatewayOptions, job: JobState, archive: Buffer, startedAt: string): Promise<void> {
@@ -384,13 +385,11 @@ async function writePackagedModel(options: GatewayOptions, job: JobState, archiv
 
 function cameraCenters(files: Map<string, Buffer>): { name: string; center: [number, number, number] }[] {
   let offset = null;
-  let geographic = shotsAreGeographic(GEO_PROJ);
+  // shots.geojson is EPSG:4326 for the local tmerc this gateway wrote.
+  // Do not read odm_georeferencing_model_geo.txt: its "WGS84 UTM 31N" header is not that proj string.
+  const geographic = true;
   for (const [name, bytes] of files) {
-    if (/coords\.txt$/i.test(name)) offset = meshFrameOffset(bytes.toString("utf8"));
-    if (/geo\.txt$/i.test(name)) {
-      const header = bytes.toString("utf8").split(/\r?\n/).find((line) => line.trim());
-      if (header) geographic = shotsAreGeographic(header);
-    }
+    if (/coords\.txt$/i.test(name) && !/geo\.txt$/i.test(name)) offset = meshFrameOffset(bytes.toString("utf8"));
   }
   let best: { name: string; center: [number, number, number] }[] = [];
   for (const [name, bytes] of files) {
