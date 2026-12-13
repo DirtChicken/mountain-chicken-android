@@ -62,16 +62,58 @@ export function opensfmCenter(rotation: number[], translation: number[]): [numbe
   return [x, y, z];
 }
 
+type Shot = { rotation?: number[]; translation?: number[] };
+
+/** OpenSfM writes a list of reconstructions. Older files are a single object. */
 export function centersFromReconstruction(json: unknown): { name: string; center: [number, number, number] }[] {
-  const shots = (json as { shots?: Record<string, { rotation?: number[]; translation?: number[] }> })?.shots;
-  if (!shots) return [];
-  const centers = [];
-  for (const [name, shot] of Object.entries(shots)) {
-    if (!shot.rotation || !shot.translation) continue;
-    const center = opensfmCenter(shot.rotation, shot.translation);
+  const models = Array.isArray(json) ? json : json && typeof json === "object" ? [json] : [];
+  const centers: { name: string; center: [number, number, number] }[] = [];
+  for (const model of models) {
+    const shots = (model as { shots?: Record<string, Shot> }).shots;
+    if (!shots) continue;
+    for (const [name, shot] of Object.entries(shots)) {
+      if (!shot?.rotation || !shot.translation) continue;
+      const center = opensfmCenter(shot.rotation, shot.translation);
+      if (center) centers.push({ name, center });
+    }
+  }
+  return centers;
+}
+
+/** shots.geojson keeps filename plus the same OpenSfM rotation and translation. */
+export function centersFromShotsGeoJson(json: unknown): { name: string; center: [number, number, number] }[] {
+  const features = (json as { features?: { properties?: { filename?: string; rotation?: number[]; translation?: number[] } }[] }).features;
+  if (!features) return [];
+  const centers: { name: string; center: [number, number, number] }[] = [];
+  for (const feature of features) {
+    const name = feature.properties?.filename;
+    const rotation = feature.properties?.rotation;
+    const translation = feature.properties?.translation;
+    if (!name || !rotation || !translation) continue;
+    const center = opensfmCenter(rotation, translation);
     if (center) centers.push({ name, center });
   }
   return centers;
+}
+
+export function pairCenters(
+  centers: { name: string; center: [number, number, number] }[],
+  poses: Record<string, { worldFromCamera?: number[] }>,
+): { name: string; source: [number, number, number]; target: [number, number, number] }[] {
+  const byName = new Map<string, { worldFromCamera?: number[] }>();
+  for (const [name, pose] of Object.entries(poses)) byName.set(poseKey(name), pose);
+  const pairs = [];
+  for (const item of centers) {
+    const pose = byName.get(poseKey(item.name));
+    const target = pose?.worldFromCamera ? cameraCenter(pose.worldFromCamera) : null;
+    if (target) pairs.push({ name: item.name, source: item.center, target });
+  }
+  return pairs;
+}
+
+function poseKey(name: string): string {
+  const base = (name.split(/[/\\]/).pop() ?? name).toLowerCase();
+  return base.replace(/\.(jpe?g|png|tif|tiff)$/i, "");
 }
 
 function rodrigues(rotation: number[]): number[][] {

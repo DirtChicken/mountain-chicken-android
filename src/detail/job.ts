@@ -254,19 +254,9 @@ async function work(meshUrl: string): Promise<void> {
     if (!model.ok) throw new Error("The detailed model did not download");
     const alignment = await request(`${base}/v1/jobs/${jobId}/alignment.json`, { headers }) as { pairs?: AlignmentPair[] };
     const similarity = similarityFromPairs(alignment.pairs ?? []);
-    if (!similarity || similarity.scale < 0.2 || similarity.scale > 5) {
-      await publish(meshUrl, {
-        jobId,
-        taskId,
-        phase: "failed",
-        status: "failed",
-        report,
-        gateway: "Alignment was rejected.",
-        message: "The PC finished a model, but it could not be lined up with this scan. The rough model is still the one on screen.",
-      });
-      return;
-    }
-    const glb = transformGlb(new Uint8Array(await model.arrayBuffer()), similarity);
+    const downloaded = new Uint8Array(await model.arrayBuffer());
+    const linedUp = Boolean(similarity && similarity.scale >= 0.2 && similarity.scale <= 5);
+    const glb = linedUp && similarity ? transformGlb(downloaded, similarity) : downloaded;
     const detail = new File(new File(meshUrl).parentDirectory, "mesh-detail.glb");
     if (!detail.exists) detail.create();
     await detail.write(glb);
@@ -278,8 +268,10 @@ async function work(meshUrl: string): Promise<void> {
       status: "complete",
       progress: 100,
       report: savedReport,
-      gateway: "Model downloaded.",
-      message: `High detail model is lined up with this scan (scale ${similarity.scale.toFixed(2)}). Turn it all the way around. The rough mesh is still here if this one will not open.`,
+      gateway: linedUp ? "Model downloaded and lined up." : "Model downloaded in the photogrammetry frame.",
+      message: linedUp && similarity
+        ? `High detail model is lined up with this scan (scale ${similarity.scale.toFixed(2)}). Turn it all the way around. The rough mesh is still here if this one will not open.`
+        : "High detail model is on the phone in the photogrammetry frame. It could not be lined up with this scan, so plotted holds stay on the rough model.",
     });
   } catch (error) {
     const text = error instanceof Error ? error.message : "The PC could not be reached";

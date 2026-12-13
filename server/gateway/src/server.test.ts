@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, type OdmClient } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, centersFromReconstruction, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, pairCenters, type OdmClient } from "./odm.js";
 import { buildTexturedGlb, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
+import { unzip } from "./zip.js";
 import { encode } from "jpeg-js";
 import { fitAtlas } from "./texture.js";
 import { createGateway } from "./server.js";
@@ -52,6 +54,7 @@ test("a NodeODM setup failure is handed off again", async () => {
       : { status: 30, progress: 0, processingTime: -1, error: "ENOTDIR: not a directory" },
     downloadAll: async () => storedZip([
       { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") },
+      { name: "odm_texturing/atlas.jpg", data: tinyJpeg() },
     ]),
   };
   const gateway = createGateway({ key: KEY, store: new JobStore(dir), odm, setupRetryMs: [0, 0] });
@@ -88,6 +91,96 @@ test("a NodeODM setup failure is handed off again", async () => {
   }
 });
 
+test("OpenSfM's reconstruction list matches a photo name with a path", () => {
+  const centers = centersFromReconstruction([
+    { shots: { "images/Photo-1.JPG": { rotation: [0, 0, 0], translation: [0, 0, 1] } } },
+    { shots: { "other.jpg": { rotation: [0, 0, 0], translation: [1, 0, 0] } } },
+  ]);
+  assert.equal(centers.length, 2);
+  const pairs = pairCenters(centers, { "photo-1.jpg": { worldFromCamera: identity() } });
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].name, "images/Photo-1.JPG");
+});
+
+test("a PNG atlas becomes a JPEG in the GLB", () => {
+  const png = tinyPng(4, 2, [20, 140, 220, 255]);
+  const built = buildTexturedGlb(
+    "mtllib model.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+    png,
+  );
+  assert.ok(built.textureWidth > 0);
+  assert.ok(built.textureBytes > 0);
+  const jsonLength = new DataView(built.glb.buffer, built.glb.byteOffset, built.glb.byteLength).getUint32(12, true);
+  const json = new TextDecoder().decode(built.glb.slice(20, 20 + jsonLength));
+  assert.match(json, /image\/jpeg/);
+  assert.equal(built.parts, 1);
+});
+
+test("repackage keeps a PNG atlas and camera pairs from an existing NodeODM task", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mc-gateway-repack-"));
+  const store = new JobStore(dir);
+  const job = store.create();
+  job.taskId = "task-done";
+  job.status = "complete";
+  job.message = "old";
+  job.poses["photo-1.jpg"] = {
+    name: "photo-1.jpg",
+    fx: 1,
+    fy: 1,
+    cx: 0,
+    cy: 0,
+    width: 2,
+    height: 2,
+    worldFromCamera: identity(),
+  };
+  store.write(job);
+  const odm: OdmClient = {
+    reachable: async () => true,
+    createTask: async () => { throw new Error("should not rerun"); },
+    taskInfo: async () => ({ status: 40, progress: 100 }),
+    downloadAll: async () => storedZip([
+      { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("mtllib model.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n") },
+      { name: "odm_texturing/model.mtl", data: Buffer.from("newmtl material\nmap_Kd atlas.png\n") },
+      { name: "odm_texturing/atlas.png", data: tinyPng(2, 2, [10, 20, 30, 255]) },
+      { name: "opensfm/reconstruction.json", data: Buffer.from(JSON.stringify([{ shots: { "images/photo-1.jpg": { rotation: [0, 0, 0], translation: [0, 0, 1] } } }])) },
+    ]),
+  };
+  const gateway = createGateway({ key: KEY, store, odm });
+  const port = await gateway.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const started = await fetch(`${base}/v1/jobs/${job.id.slice(0, 8)}/repackage`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    assert.equal(started.status, 202);
+    let status = "";
+    let message = "";
+    for (let i = 0; i < 30 && status !== "complete" && status !== "failed"; i++) {
+      const body = await (await fetch(`${base}/v1/jobs/${job.id}`, { headers: { authorization: `Bearer ${KEY}` } })).json() as { status: string; message: string; report?: { textureWidth?: number; parts?: number } };
+      status = body.status;
+      message = body.message;
+      if (status === "complete" || status === "failed") {
+        assert.ok((body.report?.textureWidth ?? 0) > 0, message);
+        assert.equal(body.report?.parts, 1);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    assert.equal(status, "complete", message);
+    const alignment = await (await fetch(`${base}/v1/jobs/${job.id}/alignment.json`, { headers: { authorization: `Bearer ${KEY}` } })).json() as { pairs: unknown[] };
+    assert.equal(alignment.pairs.length, 1);
+  } finally {
+    await gateway.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a zip data descriptor still yields the file from the central directory", () => {
+  const files = unzip(zipWithDescriptor("opensfm/reconstruction.json", Buffer.from("{\"shots\":{}}")));
+  assert.equal(files.get("opensfm/reconstruction.json")?.toString("utf8"), "{\"shots\":{}}");
+});
+
 test("a mesh with too many vertices is split into 16-bit pieces", () => {
   const positions = [];
   const uvs = [];
@@ -114,6 +207,7 @@ test("gateway requires the app key, resumes a photo, and rejects a skipped chunk
     taskInfo: async () => ({ status: 40, progress: 100 }),
     downloadAll: async () => storedZip([
       { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") },
+      { name: "odm_texturing/atlas.jpg", data: tinyJpeg() },
       { name: "opensfm/reconstruction.json", data: Buffer.from(JSON.stringify({
         shots: { "photo-1.jpg": { rotation: [0, 0, 0], translation: [0, 0, 0] } },
       })) },
@@ -231,8 +325,73 @@ test("obj triangles survive parsing", () => {
   assert.equal(mesh.positions.length, 9);
 });
 
+function tinyJpeg(): Buffer {
+  const encoded = encode({ data: new Uint8Array(2 * 2 * 4).fill(180), width: 2, height: 2 }, 80);
+  return Buffer.from(encoded.data);
+}
+
 function identity(): number[] {
   return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+
+function tinyPng(width: number, height: number, rgba: number[]): Buffer {
+  const stride = width * 4;
+  const raw = Buffer.alloc(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    raw[y * (1 + stride)] = 0;
+    for (let x = 0; x < width; x++) {
+      const at = y * (1 + stride) + 1 + x * 4;
+      raw[at] = rgba[0];
+      raw[at + 1] = rgba[1];
+      raw[at + 2] = rgba[2];
+      raw[at + 3] = rgba[3];
+    }
+  }
+  const idat = deflateSync(raw);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function chunk(type: string, data: Buffer): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "ascii");
+  const crc = Buffer.alloc(4);
+  return Buffer.concat([head, data, crc]);
+}
+
+function zipWithDescriptor(name: string, data: Buffer): Buffer {
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(0x0008, 6);
+  local.writeUInt16LE(name.length, 26);
+  const descriptor = Buffer.alloc(16);
+  descriptor.writeUInt32LE(0x08074b50, 0);
+  descriptor.writeUInt32LE(data.length, 8);
+  descriptor.writeUInt32LE(data.length, 12);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt32LE(data.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(name.length, 28);
+  const nameBuf = Buffer.from(name);
+  const centralStart = 30 + nameBuf.length + data.length + descriptor.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(46 + nameBuf.length, 12);
+  eocd.writeUInt32LE(centralStart, 16);
+  return Buffer.concat([local, nameBuf, data, descriptor, central, nameBuf, eocd]);
 }
 
 function storedZip(files: { name: string; data: Buffer }[]): Buffer {

@@ -81,3 +81,9 @@ curl http://127.0.0.1:8787/health
 ```
 
 `docker compose down` does not delete `D:\nodeodm-data` and does not delete the `nodeodm-data` volume. After this, open the rock on the phone and tap **Retry upload**. The photos are already on the phone.
+
+To pack an existing NodeODM result again (texture and camera pairs) without another 10 minute run, use the gateway job id or its first characters. `?rerun=1` submits the stored photos to NodeODM from scratch.
+
+```powershell
+curl -X POST -H "Authorization: Bearer $env:APP_KEY" http://127.0.0.1:8787/v1/jobs/503b9757/repackage
+```

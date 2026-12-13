@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { PoseRecord } from "./odm.js";
@@ -60,6 +60,18 @@ export class JobStore {
     const path = join(this.root, id, "job.json");
     if (!existsSync(path)) return null;
     return JSON.parse(readFileSync(path, "utf8")) as JobState;
+  }
+
+  /** Full id, or a unique prefix such as the first 8 characters. */
+  find(idOrPrefix: string): JobState | null {
+    const exact = safeId(idOrPrefix) ? this.read(idOrPrefix) : null;
+    if (exact) return exact;
+    if (!/^[0-9a-f-]{4,36}$/i.test(idOrPrefix)) return null;
+    const matches = readdirSync(this.root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.toLowerCase().startsWith(idOrPrefix.toLowerCase()))
+      .map((entry) => entry.name);
+    if (matches.length !== 1) return null;
+    return this.read(matches[0]);
   }
 
   write(job: JobState): void {

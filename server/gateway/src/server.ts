@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, cameraCenter, centersFromReconstruction, geoText, isRetryableOdmFailure, type OdmClient, type OdmInfo, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, centersFromReconstruction, centersFromShotsGeoJson, geoText, isRetryableOdmFailure, pairCenters, type OdmClient, type OdmInfo, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -78,6 +78,28 @@ async function route(options: GatewayOptions, request: IncomingMessage, response
   }
   if (job && request.method === "POST" && url.pathname.endsWith("/start") === false && request.method === "POST") {
     // handled below
+  }
+  const repackageMatch = request.method === "POST" ? /^\/v1\/jobs\/([^/]+)\/repackage$/.exec(url.pathname) : null;
+  if (repackageMatch) {
+    const state = options.store.find(decodeURIComponent(repackageMatch[1]));
+    if (!state) return send(response, 404, { error: "No such job" });
+    const rerun = url.searchParams.get("rerun") === "1";
+    state.status = "queued";
+    state.message = rerun || !state.taskId
+      ? "Submitting the stored photos to NodeODM again."
+      : "Packing the finished NodeODM model again.";
+    options.store.write(state);
+    const run = rerun || !state.taskId
+      ? processJob(options, state)
+      : repackageExisting(options, state);
+    void run.catch((error: unknown) => {
+      const latest = options.store.read(state.id) ?? state;
+      latest.status = "failed";
+      latest.message = error instanceof Error ? error.message : "Packaging failed";
+      options.store.write(latest);
+    });
+    send(response, 202, options.store.read(state.id));
+    return;
   }
   if (request.method === "POST" && /^\/v1\/jobs\/([^/]+)\/start$/.exec(url.pathname)) {
     const id = /^\/v1\/jobs\/([^/]+)\/start$/.exec(url.pathname)?.[1] ?? "";
@@ -235,29 +257,40 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   const retryMs = options.setupRetryMs ?? [3000, 8000];
   const taskId = await runUntilBuilt(options, job, files, retryMs);
   const archive = await options.odm.downloadAll(taskId);
+  await writePackagedModel(options, job, archive, new Date(started).toISOString());
+}
+
+async function repackageExisting(options: GatewayOptions, job: JobState): Promise<void> {
+  if (!job.taskId) throw new Error("This job has no NodeODM task to pack again");
+  job.status = "running";
+  job.message = "Downloading the finished NodeODM model to pack it again.";
+  options.store.write(job);
+  const archive = await options.odm.downloadAll(job.taskId);
+  await writePackagedModel(options, job, archive, job.report?.startedAt ?? job.createdAt);
+}
+
+async function writePackagedModel(options: GatewayOptions, job: JobState, archive: Buffer, startedAt: string): Promise<void> {
   const filesInZip = unzip(archive);
-  const objBytes = pickBuffer(
-    filesInZip,
-    (name) => name.toLowerCase().endsWith(".obj"),
-    (name, bytes) => (/textur/i.test(name) ? 1e12 : 0) + bytes.length,
-  );
-  const obj = objBytes?.toString("utf8") ?? findText(filesInZip, ".obj");
+  const objEntry = pickNamed(filesInZip, (name) => name.toLowerCase().endsWith(".obj"), (name, bytes) => (/textur/i.test(name) ? 1e12 : 0) + bytes.length);
+  const obj = objEntry?.bytes.toString("utf8") ?? findText(filesInZip, ".obj");
   if (!obj) throw new Error("NodeODM finished without a textured OBJ");
-  const texture = pickBuffer(
-    filesInZip,
-    (name) => /\.jpe?g$/i.test(name),
-    (name, bytes) => (/textur|atlas|_kd/i.test(name) ? 1e12 : 0) + bytes.length,
-  );
-  const built = buildTexturedGlb(obj, texture ? new Uint8Array(texture) : null);
+  const texture = selectAtlas(filesInZip, obj);
+  if (!texture) {
+    throw new Error("NodeODM finished the mesh without a texture atlas. No PNG or JPEG map_Kd was in the result, so the model was not marked complete.");
+  }
+  const built = buildTexturedGlb(obj, new Uint8Array(texture));
+  if (!built.textureWidth || !built.textureBytes) {
+    throw new Error("The texture atlas could not be packed into the GLB.");
+  }
   const modelPath = options.store.modelPath(job.id);
   mkdirSync(dirname(modelPath), { recursive: true });
   writeFileSync(modelPath, built.glb);
   const finished = Date.now();
   job.report = {
     options: CLOSE_RANGE_OPTIONS,
-    startedAt: job.report?.startedAt ?? new Date(started).toISOString(),
+    startedAt,
     finishedAt: new Date(finished).toISOString(),
-    seconds: Math.round((finished - started) / 1000),
+    seconds: Math.round((finished - Date.parse(startedAt)) / 1000),
     glbBytes: built.glb.length,
     triangles: built.triangles,
     vertices: built.vertices,
@@ -266,20 +299,101 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
     textureBytes: built.textureBytes,
     parts: built.parts,
   };
-  const reconstruction = findText(filesInZip, "reconstruction.json");
-  const centers = reconstruction ? centersFromReconstruction(JSON.parse(reconstruction)) : [];
-  const pairs = centers.flatMap((item) => {
-    const pose = job.poses[item.name];
-    const target = pose ? cameraCenter(pose.worldFromCamera) : null;
-    return target ? [{ name: item.name, source: item.center, target }] : [];
-  });
+  const centers = cameraCenters(filesInZip);
+  const pairs = pairCenters(centers, job.poses);
   writeFileSync(options.store.alignmentPath(job.id), JSON.stringify({ pairs }));
+  const pieces = `${built.parts} pieces share one texture so each stays under the phone's 16-bit index limit.`;
   job.status = "complete";
   job.progress = 100;
   job.message = pairs.length >= 3
-    ? "Detailed model is ready to line up with the scan."
-    : "Detailed model is ready, but NodeODM did not return enough camera positions to line it up.";
+    ? `Detailed model is ready to line up with the scan. ${pieces}`
+    : `Detailed model is ready in the photogrammetry frame (${pairs.length} camera pairs). ${pieces} The phone can still show it.`;
   options.store.write(job);
+}
+
+function cameraCenters(files: Map<string, Buffer>): { name: string; center: [number, number, number] }[] {
+  let best: { name: string; center: [number, number, number] }[] = [];
+  for (const [name, bytes] of files) {
+    if (!/reconstruction[^/]*\.json$/i.test(name)) continue;
+    try {
+      const centers = centersFromReconstruction(JSON.parse(bytes.toString("utf8")));
+      if (centers.length > best.length) best = centers;
+    } catch {
+      // A broken sidecar does not hide a later reconstruction file.
+    }
+  }
+  if (best.length) return best;
+  for (const [name, bytes] of files) {
+    if (!/shots\.geojson$/i.test(name)) continue;
+    try {
+      const centers = centersFromShotsGeoJson(JSON.parse(bytes.toString("utf8")));
+      if (centers.length > best.length) best = centers;
+    } catch {
+      // Same as above.
+    }
+  }
+  return best;
+}
+
+function selectAtlas(files: Map<string, Buffer>, objText: string): Buffer | null {
+  const mtlName = /^mtllib\s+(.+)$/im.exec(objText)?.[1]?.trim();
+  const mtl = (mtlName ? fileByName(files, mtlName) : null) ?? findTextBuffer(files, ".mtl");
+  if (mtl) {
+    const mapped = mapKdFile(mtl.toString("utf8"));
+    if (mapped) {
+      const bytes = fileByName(files, mapped);
+      if (bytes) return bytes;
+    }
+  }
+  return pickBuffer(
+    files,
+    (name) => /\.(png|jpe?g)$/i.test(name),
+    (name, bytes) => (/textur|atlas|map_kd/i.test(name) ? 1e12 : 0) + bytes.length,
+  );
+}
+
+function mapKdFile(mtl: string): string | null {
+  for (const raw of mtl.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!/^map_kd\b/i.test(line)) continue;
+    const image = [...line.split(/\s+/)].reverse().find((token) => /\.(png|jpe?g)$/i.test(token));
+    if (image) return image;
+  }
+  return null;
+}
+
+function fileByName(files: Map<string, Buffer>, wanted: string): Buffer | null {
+  const key = wanted.split(/[/\\]/).pop()?.toLowerCase();
+  if (!key) return null;
+  for (const [name, bytes] of files) {
+    if ((name.split(/[/\\]/).pop() ?? "").toLowerCase() === key) return bytes;
+  }
+  return null;
+}
+
+function findTextBuffer(files: Map<string, Buffer>, suffix: string): Buffer | null {
+  for (const [name, bytes] of files) {
+    if (name.toLowerCase().endsWith(suffix)) return bytes;
+  }
+  return null;
+}
+
+function pickNamed(
+  files: Map<string, Buffer>,
+  accept: (name: string) => boolean,
+  rank: (name: string, bytes: Buffer) => number,
+): { name: string; bytes: Buffer } | null {
+  let best: { name: string; bytes: Buffer } | null = null;
+  let score = -Infinity;
+  for (const [name, bytes] of files) {
+    if (!accept(name)) continue;
+    const next = rank(name, bytes);
+    if (next >= score) {
+      score = next;
+      best = { name, bytes };
+    }
+  }
+  return best;
 }
 
 function readBody(request: IncomingMessage): Promise<Buffer> {

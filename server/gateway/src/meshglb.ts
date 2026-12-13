@@ -1,4 +1,4 @@
-import { fitAtlas } from "./texture.js";
+import { atlasFromImage } from "./texture.js";
 
 const MAX_VERTICES = 65000;
 export const MAX_TRIANGLES = 400_000;
@@ -263,9 +263,9 @@ export type GlbBuild = {
   textureBytes: number;
 };
 
-export function buildTexturedGlb(objText: string, jpeg: Uint8Array | null, maxVertices = MAX_VERTICES): GlbBuild {
+export function buildTexturedGlb(objText: string, image: Uint8Array | null, maxVertices = MAX_VERTICES): GlbBuild {
   const mesh = decimateMesh(parseObj(objText));
-  const atlas = jpeg && jpeg.length ? fitAtlas(jpeg) : null;
+  const atlas = image && image.length ? atlasFromImage(image) : null;
   const parts = splitMesh(mesh, maxVertices);
   return {
     glb: meshToGlb(parts, atlas ? atlas.bytes : null),
