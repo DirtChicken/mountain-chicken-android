@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { CLOSE_RANGE_OPTIONS, cameraCenter, centersFromReconstruction, geoText, type OdmClient, type PoseRecord } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, cameraCenter, centersFromReconstruction, geoText, isRetryableOdmFailure, type OdmClient, type OdmInfo, type PoseRecord } from "./odm.js";
 import { buildTexturedGlb } from "./meshglb.js";
 import { findText, pickBuffer, unzip } from "./zip.js";
 import { applyChunk, JobStore, safeName, type JobState } from "./store.js";
@@ -11,15 +11,22 @@ export type GatewayOptions = {
   store: JobStore;
   odm: OdmClient;
   port?: number;
+  /** Delays before each setup retry. Two entries means the first try plus two retries. */
+  setupRetryMs?: number[];
 };
 
 export function createGateway(options: GatewayOptions) {
   const server = createServer(async (request, response) => {
+    const started = Date.now();
+    const pathOnly = (request.url ?? "/").split("?")[0] ?? "/";
     try {
       await route(options, request, response);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Gateway error";
       send(response, 400, { error: message });
+    } finally {
+      const ip = request.socket.remoteAddress ?? "-";
+      console.log(`${request.method ?? "?"} ${pathOnly} ${response.statusCode} ${Date.now() - started}ms ${ip}`);
     }
   });
   return {
@@ -78,6 +85,10 @@ async function route(options: GatewayOptions, request: IncomingMessage, response
     if (!state) return send(response, 404, { error: "No such job" });
     const ready = Object.values(state.photos).filter((item) => item.complete).length;
     if (ready < 2) return send(response, 409, { error: "Need at least two complete photos" });
+    if (state.status === "running") {
+      send(response, 202, state);
+      return;
+    }
     state.status = "queued";
     state.message = "Handing the photos to NodeODM.";
     options.store.write(state);
@@ -155,6 +166,63 @@ async function savePose(store: JobStore, id: string, rawName: string, request: I
   send(response, 200, { ok: true });
 }
 
+async function runUntilBuilt(
+  options: GatewayOptions,
+  job: JobState,
+  files: { name: string; bytes: Buffer }[],
+  retryMs: number[],
+): Promise<string> {
+  const maxAttempts = retryMs.length + 1;
+  let lastError = "NodeODM failed";
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      job.status = "running";
+      job.message = `NodeODM setup failed (${lastError}). Trying again (${attempt}/${retryMs.length}).`;
+      options.store.write(job);
+      await new Promise((resolve) => setTimeout(resolve, retryMs[attempt - 1] ?? 3000));
+    }
+    let taskId: string;
+    try {
+      taskId = await options.odm.createTask(files);
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : "NodeODM could not be reached";
+      if (attempt < maxAttempts - 1 && isRetryableOdmFailure({ thrown: error })) continue;
+      throw new Error(lastError);
+    }
+    job.taskId = taskId;
+    job.status = "running";
+    job.message = "NodeODM is building a textured mesh.";
+    options.store.write(job);
+    const outcome = await pollTask(options, job, taskId);
+    if (outcome.done) return taskId;
+    lastError = outcome.error;
+    if (attempt < maxAttempts - 1 && outcome.retry) continue;
+    throw new Error(lastError);
+  }
+  throw new Error(lastError);
+}
+
+async function pollTask(options: GatewayOptions, job: JobState, taskId: string): Promise<{ done: true } | { done: false; retry: boolean; error: string }> {
+  for (;;) {
+    let info: OdmInfo;
+    try {
+      info = await options.odm.taskInfo(taskId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "NodeODM could not be reached";
+      return { done: false, retry: isRetryableOdmFailure({ thrown: error }), error: message };
+    }
+    job.progress = info.progress;
+    if (info.status === 30) {
+      const error = info.error || "NodeODM failed";
+      return { done: false, retry: isRetryableOdmFailure(info), error };
+    }
+    if (info.status === 40) return { done: true };
+    job.message = `NodeODM ${Math.round(info.progress)}%.`;
+    options.store.write(job);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
 async function processJob(options: GatewayOptions, job: JobState): Promise<void> {
   const files = Object.entries(job.photos)
     .filter(([, photo]) => photo.complete)
@@ -164,20 +232,8 @@ async function processJob(options: GatewayOptions, job: JobState): Promise<void>
   if (poses.length) files.push({ name: "geo.txt", bytes: Buffer.from(geoText(poses)) });
   const started = Date.now();
   job.report = { options: CLOSE_RANGE_OPTIONS, startedAt: new Date(started).toISOString() };
-  const taskId = await options.odm.createTask(files);
-  job.taskId = taskId;
-  job.status = "running";
-  job.message = "NodeODM is building a textured mesh.";
-  options.store.write(job);
-  for (;;) {
-    const info = await options.odm.taskInfo(taskId);
-    job.progress = info.progress;
-    if (info.status === 30) throw new Error(info.error || "NodeODM failed");
-    if (info.status === 40) break;
-    job.message = `NodeODM ${Math.round(info.progress)}%.`;
-    options.store.write(job);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
+  const retryMs = options.setupRetryMs ?? [3000, 8000];
+  const taskId = await runUntilBuilt(options, job, files, retryMs);
   const archive = await options.odm.downloadAll(taskId);
   const filesInZip = unzip(archive);
   const objBytes = pickBuffer(

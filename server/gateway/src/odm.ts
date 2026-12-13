@@ -90,7 +90,32 @@ function rodrigues(rotation: number[]): number[][] {
   ];
 }
 
-export type OdmInfo = { status: number; progress: number; error?: string };
+export type OdmInfo = { status: number; progress: number; error?: string; processingTime?: number };
+
+export type OdmInfoPayload = {
+  status?: { code?: number; errorMessage?: string };
+  progress?: number;
+  error?: string;
+  processingTime?: number;
+};
+
+/** NodeODM puts the real failure on status.errorMessage. Older replies used a top-level error. */
+export function odmErrorFromPayload(payload: OdmInfoPayload): string | undefined {
+  const fromStatus = payload.status?.errorMessage?.trim();
+  if (fromStatus) return fromStatus;
+  const top = payload.error?.trim();
+  return top || undefined;
+}
+
+/** Setup never started, the temp dir could not be moved, or NodeODM dropped the connection. */
+export function isRetryableOdmFailure(input: { status?: number; error?: string; processingTime?: number; thrown?: unknown }): boolean {
+  const thrown = input.thrown instanceof Error ? input.thrown.message : typeof input.thrown === "string" ? input.thrown : "";
+  const text = `${thrown} ${input.error ?? ""}`;
+  if (/ENOTDIR|ENOENT|Cannot move|not a directory|Callback was already called|ECONNREFUSED|ECONNRESET|EAI_AGAIN|fetch failed|socket hang up|other side closed|NodeODM (?:refused the task|status) \(5\d\d\)/i.test(text)) {
+    return true;
+  }
+  return input.status === 30 && input.processingTime === -1;
+}
 
 export type OdmClient = {
   reachable(): Promise<boolean>;
@@ -129,8 +154,13 @@ export function nodeOdmClient(baseUrl: string): OdmClient {
     async taskInfo(uuid) {
       const response = await fetch(`${root}/task/${uuid}/info`, { signal: AbortSignal.timeout(8000) });
       if (!response.ok) throw new Error(`NodeODM status ${response.status}`);
-      const payload = await response.json() as { status?: { code?: number }; progress?: number; error?: string };
-      return { status: payload.status?.code ?? 0, progress: payload.progress ?? 0, error: payload.error };
+      const payload = await response.json() as OdmInfoPayload;
+      return {
+        status: payload.status?.code ?? 0,
+        progress: payload.progress ?? 0,
+        error: odmErrorFromPayload(payload),
+        processingTime: payload.processingTime,
+      };
     },
     async downloadAll(uuid) {
       const response = await fetch(`${root}/task/${uuid}/download/all.zip`);

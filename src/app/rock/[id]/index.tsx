@@ -34,7 +34,7 @@ export default function RockScreen() {
       void readDetailJob(meshUrl).then((job) => {
         if (!alive) return;
         setDetailJob(job);
-        if (job && job.status !== "complete" && job.status !== "failed") runDetailJob(meshUrl);
+        if (job && job.status !== "complete") runDetailJob(meshUrl);
       });
     };
     tick();

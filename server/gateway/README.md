@@ -2,7 +2,7 @@
 
 This is the service the phone talks to. It checks the app key, stores the photos and their ARCore poses, and asks NodeODM (GPU) to build a textured mesh. NodeODM is not published on the network. Only port **8787** is.
 
-The PC in this setup is Windows 11 at `192.168.1.147`, with Docker Desktop, a Quadro P2000, and the existing photos/models under `D:\nodeodm-data`. The phone reaches that address on the home LAN, or through UniFi Teleport when it is away.
+The PC in this setup is Windows 11 at `192.168.1.147`, with Docker Desktop and a Quadro P2000. The phone reaches that address on the home LAN, or through UniFi Teleport when it is away. NodeODM keeps each task on a Linux Docker volume (`nodeodm-data`), not on `D:\`.
 
 ## One-time setup
 
@@ -16,7 +16,7 @@ copy .env.example .env
 notepad .env
 ```
 
-Set `APP_KEY` to that secret. Leave `NODEODM_DATA=D:/nodeodm-data` if that folder is where you want NodeODM to keep its work. Leave `NODEODM_URL` as `http://nodeodm:3000` so the gateway uses the container started by Compose, not a port on the host.
+Set `APP_KEY` to that secret. Leave `NODEODM_URL` as `http://nodeodm:3000` so the gateway uses the container started by Compose, not a port on the host. Do not point NodeODM at `D:\nodeodm-data`. That Windows folder made NodeODM's upload move fail.
 
 4. Stop the NodeODM container you already run on `127.0.0.1:3000`. The P2000 can only feed one GPU container, and Compose starts its own. Publishing 3000 is no longer needed.
 
@@ -62,14 +62,22 @@ In the app, open Settings. Server URL `http://192.168.1.147:8787`. App key is th
 - There is no GPS. ARCore camera centers go in as `geo.txt` in a local meter frame (`gps-accuracy` 0.2 m) so the mesh keeps a real scale. The phone still lines that mesh up with the scan.
 - The textured OBJ (`odm_texturing`) and its JPEG atlas become one GLB. The atlas is capped at 4096 pixels and JPEG-compressed. The mesh is capped around 400,000 triangles and split so each piece has at most 65000 vertices and 16-bit indices. The material is unlit so the photo is not washed out by a second light.
 
+## Where NodeODM stores the task
+
+NodeODM writes the upload to `/var/www/tmp` and then moves it to `/var/www/data/<uuid>/images`. On Docker Desktop that data path used to be `D:\nodeodm-data`. The move then crossed from the Linux container onto the Windows drive and failed (`ENOTDIR`, `ENOENT`, or `Callback was already called`, which restarted NodeODM).
+
+Compose now stores `/var/www/data` on the named volume `nodeodm-data`. The container start script points `/var/www/tmp` at a folder on that same volume, so the move is a rename. The gateway still downloads the finished zip over HTTP from NodeODM. Nothing on `D:\nodeodm-data` has to be copied. Old tasks there can stay.
+
 ## Stop and update
 
-The gateway on this PC is a copy of `server\gateway`, currently at `C:\mountain-chicken-gateway`. After a gateway change, copy that folder over the copy (leave the existing `.env` in place), then rebuild the gateway image. NodeODM's image does not need a new pull. The new options are sent on the next task.
+The gateway on this PC is a copy of `server\gateway`, currently at `C:\mountain-chicken-gateway`. Copy the updated folder over that copy and leave the existing `.env` in place (`APP_KEY` stays; `NODEODM_DATA` is ignored). Then recreate both containers. Do not add `-v`. That flag would delete the new volume.
 
 ```powershell
 cd C:\mountain-chicken-gateway
-docker compose up -d --build gateway
+docker compose down
+docker compose up -d --build
+docker compose ps
 curl http://127.0.0.1:8787/health
 ```
 
-`docker compose down` does not delete `D:\nodeodm-data`. A full `docker compose up -d --build` also restarts NodeODM, which is only needed if that service was stopped.
+`docker compose down` does not delete `D:\nodeodm-data` and does not delete the `nodeodm-data` volume. After this, open the rock on the phone and tap **Retry upload**. The photos are already on the phone.

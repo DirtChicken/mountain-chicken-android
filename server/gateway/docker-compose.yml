@@ -6,7 +6,11 @@ services:
     expose:
       - "3000"
     volumes:
-      - ${NODEODM_DATA:-D:/nodeodm-data}:/var/www/data
+      # Linux volume, not a Windows drive. tmp is linked onto this volume
+      # by nodeodm-entrypoint.sh so NodeODM can rename the upload into place.
+      - nodeodm-data:/var/www/data
+      - ./nodeodm-entrypoint.sh:/nodeodm-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/nodeodm-entrypoint.sh"]
 
   gateway:
     build: .
@@ -25,3 +29,4 @@ services:
 
 volumes:
   gateway-data:
+  nodeodm-data:

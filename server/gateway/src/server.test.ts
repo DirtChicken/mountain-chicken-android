@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CLOSE_RANGE_OPTIONS, opensfmCenter, type OdmClient } from "./odm.js";
+import { CLOSE_RANGE_OPTIONS, isRetryableOdmFailure, odmErrorFromPayload, opensfmCenter, type OdmClient } from "./odm.js";
 import { buildTexturedGlb, decimateMesh, splitMesh, parseObj } from "./meshglb.js";
 import { encode } from "jpeg-js";
 import { fitAtlas } from "./texture.js";
@@ -24,6 +24,68 @@ test("close-range options ask NodeODM for a high mesh and skip the orthophoto", 
   assert.equal(names.get("skip-orthophoto"), "true");
   assert.equal(names.get("skip-report"), "true");
   assert.equal(names.get("max-concurrency"), "4");
+});
+
+test("NodeODM's errorMessage is the text the phone should show", () => {
+  assert.equal(
+    odmErrorFromPayload({ status: { code: 30, errorMessage: "ENOTDIR: not a directory, scandir 'data/x/images'" }, error: "NodeODM failed" }),
+    "ENOTDIR: not a directory, scandir 'data/x/images'",
+  );
+  assert.equal(odmErrorFromPayload({ error: "disk full" }), "disk full");
+  assert.equal(isRetryableOdmFailure({ status: 30, processingTime: -1, error: "Cannot move tmp/abc retrying" }), true);
+  assert.equal(isRetryableOdmFailure({ thrown: new Error("fetch failed") }), true);
+  assert.equal(isRetryableOdmFailure({ status: 30, processingTime: 12000, error: "out of memory" }), false);
+});
+
+test("a NodeODM setup failure is handed off again", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mc-gateway-retry-"));
+  let creates = 0;
+  const odm: OdmClient = {
+    reachable: async () => true,
+    createTask: async () => {
+      creates += 1;
+      if (creates === 1) throw new Error("ENOTDIR: not a directory, scandir 'data/abc/images'");
+      return "task-ok";
+    },
+    taskInfo: async (uuid) => uuid === "task-ok"
+      ? { status: 40, progress: 100 }
+      : { status: 30, progress: 0, processingTime: -1, error: "ENOTDIR: not a directory" },
+    downloadAll: async () => storedZip([
+      { name: "odm_texturing/odm_textured_model_geo.obj", data: Buffer.from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n") },
+    ]),
+  };
+  const gateway = createGateway({ key: KEY, store: new JobStore(dir), odm, setupRetryMs: [0, 0] });
+  const port = await gateway.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { authorization: `Bearer ${KEY}` };
+  try {
+    const created = await fetch(`${base}/v1/jobs`, { method: "POST", headers });
+    const job = await created.json() as { id: string };
+    for (const name of ["photo-1.jpg", "photo-2.jpg"]) {
+      const put = await fetch(`${base}/v1/jobs/${job.id}/photos/${name}`, {
+        method: "PUT",
+        headers: { ...headers, "content-range": "bytes 0-1/2" },
+        body: Buffer.from("zz"),
+      });
+      assert.equal(put.status, 200);
+    }
+    const started = await fetch(`${base}/v1/jobs/${job.id}/start`, { method: "POST", headers });
+    assert.equal(started.status, 202);
+    let status = "";
+    let message = "";
+    for (let i = 0; i < 30 && status !== "complete" && status !== "failed"; i++) {
+      const current = await fetch(`${base}/v1/jobs/${job.id}`, { headers });
+      const body = await current.json() as { status: string; message: string };
+      status = body.status;
+      message = body.message;
+      if (status !== "complete" && status !== "failed") await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(status, "complete", message);
+    assert.equal(creates, 2);
+  } finally {
+    await gateway.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a mesh with too many vertices is split into 16-bit pieces", () => {

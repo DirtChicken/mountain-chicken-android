@@ -47,6 +47,8 @@ export type DetailJobFile = {
   total?: number;
   taskId?: string | null;
   gateway?: string;
+  /** Set by Retry upload so a failed NodeODM task is handed off again. */
+  restart?: boolean;
   report?: DetailReport;
 };
 
@@ -193,11 +195,14 @@ async function work(meshUrl: string): Promise<void> {
       });
     }
     const remote = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
-    if (!remote.status || remote.status === "collecting") {
+    const restartFailed = remote.status === "failed" && job.restart;
+    const shouldStart = !remote.status || remote.status === "collecting" || restartFailed;
+    if (shouldStart) {
       const started = await request(`${base}/v1/jobs/${jobId}/start`, { method: "POST", headers }) as RemoteJob;
       await publish(meshUrl, {
         jobId,
         taskId: started?.taskId ?? null,
+        restart: false,
         phase: "submitted",
         status: "queued",
         progress: 40,
@@ -205,11 +210,11 @@ async function work(meshUrl: string): Promise<void> {
         message: `Submitted ${started?.taskId || jobId}.`,
       });
     }
-    let status = "running";
-    let message = "The PC is building the textured rock.";
-    let progress = 40;
-    let taskId: string | null = null;
-    let report: DetailReport | undefined;
+    let status = shouldStart ? "running" : (remote.status || "running");
+    let message = remote.message || "The PC is building the textured rock.";
+    let progress = remote.progress ?? 40;
+    let taskId: string | null = remote.taskId ?? null;
+    let report: DetailReport | undefined = slimReport(remote.report);
     while (status !== "complete" && status !== "failed") {
       await new Promise((resolve) => setTimeout(resolve, 4000));
       const body = await request(`${base}/v1/jobs/${jobId}`, { headers }) as RemoteJob;
@@ -229,7 +234,21 @@ async function work(meshUrl: string): Promise<void> {
         report,
       });
     }
-    if (status !== "complete") return;
+    if (status !== "complete") {
+      if (status === "failed") {
+        await publish(meshUrl, {
+          jobId,
+          taskId,
+          phase: "failed",
+          status: "failed",
+          restart: false,
+          gateway: message,
+          message,
+          report,
+        });
+      }
+      return;
+    }
     await publish(meshUrl, { jobId, taskId, phase: "downloading", status: "running", progress: 95, message: "Downloading the textured model." });
     const model = await fetch(`${base}/v1/jobs/${jobId}/model.glb`, { headers });
     if (!model.ok) throw new Error("The detailed model did not download");
@@ -298,7 +317,7 @@ async function uploadPhoto(base: string, headers: Record<string, string>, jobId:
 export async function resumeQueuedUploads(meshUrls: string[]): Promise<void> {
   for (const meshUrl of meshUrls) {
     const job = await readDetailJob(meshUrl);
-    if (job && job.status !== "complete" && job.status !== "failed") runDetailJob(meshUrl);
+    if (job && job.status !== "complete") runDetailJob(meshUrl);
   }
 }
 
@@ -327,7 +346,7 @@ export async function retryDetailUpload(meshUrl: string): Promise<string> {
       message: `${photos.length} photos were already on the phone. Upload starts now.`,
     });
   } else if (existing.status === "failed") {
-    await publish(meshUrl, { status: "waiting", phase: "waiting", message: "Trying the upload again." });
+    await publish(meshUrl, { status: "waiting", phase: "waiting", restart: true, message: "Trying the NodeODM handoff again." });
   }
   runDetailJob(meshUrl);
   return "Upload started.";
